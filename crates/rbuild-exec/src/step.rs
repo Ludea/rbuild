@@ -29,4 +29,3 @@ pub fn run_step(rootfs: &Path, work: &Path, run: &RunSpec, created_by: &str) -> 
     }
     upper_to_layer(&upper, created_by)
 }
-

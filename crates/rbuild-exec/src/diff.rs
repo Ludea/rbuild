@@ -69,5 +69,9 @@ pub fn upper_to_layer(upper: &Path, created_by: &str) -> Result<NewLayer> {
     enc.write_all(&raw)?;
     let tar_gz = enc.finish()?;
 
-    Ok(NewLayer { tar_gz, diff_id, created_by: created_by.to_owned() })
+    Ok(NewLayer {
+        tar_gz,
+        diff_id,
+        created_by: created_by.to_owned(),
+    })
 }

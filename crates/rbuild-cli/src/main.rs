@@ -5,8 +5,7 @@ use clap::Parser;
 use rbuild_exec::step::{run_step, RunSpec};
 use rbuild_image::{layout::LayoutWriter, pull::pull, unpack::unpack_layer};
 
-const DEFAULT_PATH: &str =
-    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Vertical slice: FROM <image> + one RUN, output as an OCI layout.
 /// Requires root (overlayfs + libcontainer).
@@ -46,7 +45,11 @@ async fn main() -> Result<()> {
     let cfg = &image.config["config"];
     let mut env: Vec<String> = cfg["Env"]
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     if !env.iter().any(|e| e.starts_with("PATH=")) {
         env.push(DEFAULT_PATH.to_owned());

@@ -43,7 +43,9 @@ impl LayoutWriter {
     pub fn create(root: &Path) -> Result<Self> {
         fs::create_dir_all(root.join("blobs/sha256"))?;
         fs::write(root.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#)?;
-        Ok(Self { root: root.to_owned() })
+        Ok(Self {
+            root: root.to_owned(),
+        })
     }
 
     fn put_blob(&self, data: &[u8]) -> Result<String> {
@@ -119,7 +121,10 @@ impl LayoutWriter {
                 "annotations": { "org.opencontainers.image.ref.name": tag },
             }],
         });
-        fs::write(self.root.join("index.json"), serde_json::to_vec_pretty(&index)?)?;
+        fs::write(
+            self.root.join("index.json"),
+            serde_json::to_vec_pretty(&index)?,
+        )?;
 
         Ok(manifest_digest)
     }

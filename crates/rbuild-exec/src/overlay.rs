@@ -26,7 +26,10 @@ impl Overlay {
             Some(opts.as_str()),
         )
         .context("overlayfs mount failed (root required)")?;
-        Ok(Self { merged: merged.to_owned(), mounted: true })
+        Ok(Self {
+            merged: merged.to_owned(),
+            mounted: true,
+        })
     }
 
     pub fn unmount(&mut self) -> Result<()> {
