@@ -11,11 +11,7 @@ use nix::{
 };
 use serde_json::{json, Value};
 
-pub struct RunSpec {
-    pub args: Vec<String>,
-    pub env: Vec<String>,
-    pub cwd: String,
-}
+use crate::step::RunSpec;
 
 /// Build config.json from oci-spec's default runtime spec, patched via JSON
 /// so we only depend on the serialized field names.
