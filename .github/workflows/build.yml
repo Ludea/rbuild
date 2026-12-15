@@ -23,7 +23,5 @@ jobs:
         run: cargo clippy -- -D warnings
       - name: build
         run: cargo build
-      - name: cargo check
-
-
-     
+      - name: check
+        run: cargo check
