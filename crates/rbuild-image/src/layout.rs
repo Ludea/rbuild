@@ -17,7 +17,16 @@ const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
+    use std::fmt::Write as _;
+
+    // Manual hex: the digest type of recent sha2 releases has no LowerHex impl.
+    Sha256::digest(data)
+        .as_slice()
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// A layer produced locally (e.g. by a RUN instruction).
