@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use oci_client::{client::ClientConfig, manifest, secrets::RegistryAuth, Client, Reference};
 
 /// A layer blob exactly as stored in the registry (compressed).
+#[derive(Clone)]
 pub struct Layer {
     pub media_type: String,
     pub data: Vec<u8>,

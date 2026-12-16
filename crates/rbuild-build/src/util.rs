@@ -68,44 +68,74 @@ pub fn parse_duration_ns(s: &str) -> Result<u64> {
     Ok(total as u64)
 }
 
-/// Resolve `name`, `uid`, `name:group` or `uid:gid` against the image's
-/// /etc/passwd and /etc/group.
-pub fn resolve_user(rootfs: &Path, spec: &str) -> Result<(u32, u32)> {
-    let (user, group) = match spec.split_once(':') {
-        Some((u, g)) => (u, Some(g)),
-        None => (spec, None),
-    };
-
+/// (uid, primary gid) of the passwd entry matching a name or a numeric uid.
+fn passwd_entry(rootfs: &Path, user: &str) -> Option<(u32, u32)> {
     let passwd = fs::read_to_string(rootfs.join("etc/passwd")).unwrap_or_default();
-    let entry = passwd.lines().find_map(|line| {
+    passwd.lines().find_map(|line| {
         let f: Vec<&str> = line.split(':').collect();
         let uid = f.get(2)?.parse::<u32>().ok()?;
         let gid = f.get(3)?.parse::<u32>().ok()?;
         (f[0] == user || user.parse::<u32>().ok() == Some(uid)).then_some((uid, gid))
-    });
+    })
+}
 
-    let (uid, default_gid) = match (entry, user.parse::<u32>()) {
+/// A numeric gid, or the gid of a group name found in /etc/group.
+fn group_id(rootfs: &Path, group: &str) -> Result<u32> {
+    if let Ok(gid) = group.parse::<u32>() {
+        return Ok(gid);
+    }
+    let groups = fs::read_to_string(rootfs.join("etc/group")).unwrap_or_default();
+    groups
+        .lines()
+        .find_map(|line| {
+            let f: Vec<&str> = line.split(':').collect();
+            if f.first() != Some(&group) {
+                return None;
+            }
+            f.get(2)?.parse::<u32>().ok()
+        })
+        .ok_or_else(|| anyhow!("unable to find group {group:?} in the image"))
+}
+
+fn split_user(spec: &str) -> (&str, Option<&str>) {
+    match spec.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (spec, None),
+    }
+}
+
+/// Resolve `name`, `uid`, `name:group` or `uid:gid` against the image's
+/// /etc/passwd and /etc/group (USER semantics).
+pub fn resolve_user(rootfs: &Path, spec: &str) -> Result<(u32, u32)> {
+    let (user, group) = split_user(spec);
+    let (uid, default_gid) = match (passwd_entry(rootfs, user), user.parse::<u32>()) {
         (Some(found), _) => found,
         (None, Ok(uid)) => (uid, 0),
         (None, Err(_)) => bail!("unable to find user {user:?} in the image"),
     };
-
     let gid = match group {
         None => default_gid,
-        Some(g) => match g.parse::<u32>() {
-            Ok(gid) => gid,
-            Err(_) => {
-                let groups = fs::read_to_string(rootfs.join("etc/group")).unwrap_or_default();
-                groups
-                    .lines()
-                    .find_map(|line| {
-                        let f: Vec<&str> = line.split(':').collect();
-                        (f.first() == Some(&g))
-                            .then(|| f.get(2)?.parse::<u32>().ok())
-                            .flatten()
-                    })
-                    .ok_or_else(|| anyhow!("unable to find group {g:?} in the image"))?
-            }
+        Some(g) => group_id(rootfs, g)?,
+    };
+    Ok((uid, gid))
+}
+
+/// `--chown` semantics: like USER, except that a numeric user without a group
+/// gets the same number as gid.
+pub fn resolve_chown(rootfs: &Path, spec: &str) -> Result<(u32, u32)> {
+    let (user, group) = split_user(spec);
+    let entry = passwd_entry(rootfs, user);
+    let uid = match user.parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => entry
+            .map(|e| e.0)
+            .ok_or_else(|| anyhow!("unable to find user {user:?} in the image"))?,
+    };
+    let gid = match group {
+        Some(g) => group_id(rootfs, g)?,
+        None => match user.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => entry.map_or(uid, |e| e.1),
         },
     };
     Ok((uid, gid))
@@ -205,6 +235,26 @@ mod tests {
         assert!(is_lone_heredoc(" <<-\"EOF\" ", "EOF"));
         assert!(!is_lone_heredoc("cat <<EOF", "EOF"));
         assert!(!is_lone_heredoc("<<EOF > /f", "EOF"));
+    }
+
+    #[test]
+    fn chown_defaults() {
+        let dir = std::env::temp_dir().join(format!("rbuild-chown-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("etc")).unwrap();
+        fs::write(
+            dir.join("etc/passwd"),
+            "app:x:1000:1001::/home/app:/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(dir.join("etc/group"), "staff:x:50:\n").unwrap();
+
+        assert_eq!(resolve_chown(&dir, "5").unwrap(), (5, 5));
+        assert_eq!(resolve_chown(&dir, "5:6").unwrap(), (5, 6));
+        assert_eq!(resolve_chown(&dir, "app").unwrap(), (1000, 1001));
+        assert_eq!(resolve_chown(&dir, "app:staff").unwrap(), (1000, 50));
+        assert!(resolve_chown(&dir, "ghost").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -36,6 +40,15 @@ fn parse_key_value(s: &str) -> Result<(String, String), String> {
         .ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
 }
 
+/// `<Dockerfile>.dockerignore` next to the Dockerfile wins over `<context>/.dockerignore`.
+fn read_dockerignore(dockerfile: &Path, context: &Path) -> Option<String> {
+    let mut specific = dockerfile.as_os_str().to_owned();
+    specific.push(".dockerignore");
+    fs::read_to_string(PathBuf::from(specific))
+        .ok()
+        .or_else(|| fs::read_to_string(context.join(".dockerignore")).ok())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -46,6 +59,7 @@ async fn main() -> Result<()> {
         .with_context(|| format!("cannot parse {}", cli.file.display()))?;
 
     let options = BuildOptions {
+        dockerignore: read_dockerignore(&cli.file, &cli.context),
         context_dir: cli.context,
         build_args: cli.build_args.into_iter().collect::<BTreeMap<_, _>>(),
         target: cli.target,
