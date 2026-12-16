@@ -27,7 +27,12 @@ impl Stages {
         self.stages
             .iter()
             .find(|s| s.name.as_deref() == Some(lower.as_str()))
-            .or_else(|| reference.parse::<usize>().ok().and_then(|i| self.stages.get(i)))
+            .or_else(|| {
+                reference
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| self.stages.get(i))
+            })
     }
 }
 
@@ -79,13 +84,21 @@ impl Dockerfile {
         if stages.is_empty() {
             return Err(ParseError::new(0, "no FROM instruction found"));
         }
-        Ok(Stages { global_args, stages })
+        Ok(Stages {
+            global_args,
+            stages,
+        })
     }
 }
 
 fn stage_name(alias: &str, line: usize) -> Result<String, ParseError> {
-    let valid = alias.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && alias.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let valid = alias
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && alias
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if valid {
         Ok(alias.to_ascii_lowercase())
     } else {
@@ -102,10 +115,9 @@ mod tests {
 
     #[test]
     fn groups_instructions_by_stage() {
-        let df = parse(
-            "ARG V=1\nFROM a:${V} AS Build\nRUN x\nFROM b\nCOPY --from=build /x /y\nCMD z\n",
-        )
-        .unwrap();
+        let df =
+            parse("ARG V=1\nFROM a:${V} AS Build\nRUN x\nFROM b\nCOPY --from=build /x /y\nCMD z\n")
+                .unwrap();
         let s = df.stages().unwrap();
         assert_eq!(s.global_args.len(), 1);
         assert_eq!(s.stages.len(), 2);
@@ -123,7 +135,10 @@ mod tests {
         assert!(parse("RUN x\nFROM a").unwrap().stages().is_err());
         assert!(parse("ARG A\n").unwrap().stages().is_err());
         assert!(parse("").unwrap().stages().is_err());
-        assert!(parse("FROM a AS x\nFROM b AS X\n").unwrap().stages().is_err());
+        assert!(parse("FROM a AS x\nFROM b AS X\n")
+            .unwrap()
+            .stages()
+            .is_err());
         assert!(parse("FROM a AS 1x\n").unwrap().stages().is_err());
     }
 }

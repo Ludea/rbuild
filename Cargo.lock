@@ -1569,11 +1569,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbuild-build"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rbuild-exec",
+ "rbuild-image",
+ "rbuild-parser",
+ "serde_json",
+ "tar",
+]
+
+[[package]]
 name = "rbuild-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rbuild-build",
  "rbuild-exec",
  "rbuild-image",
  "tokio",

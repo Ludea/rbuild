@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/rbuild-build",
     "crates/rbuild-image",
     "crates/rbuild-exec",
     "crates/rbuild-cli",

@@ -9,6 +9,8 @@ pub struct RunSpec {
     pub args: Vec<String>,
     pub env: Vec<String>,
     pub cwd: String,
+    /// (uid, gid) to run as; `None` keeps root.
+    pub user: Option<(u32, u32)>,
 }
 
 /// Run one RUN step against `rootfs` (a fully extracted image) and return the

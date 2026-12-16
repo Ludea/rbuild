@@ -23,6 +23,8 @@ impl Directives {
 pub struct Instruction {
     /// 1-based line where the instruction starts.
     pub line: usize,
+    /// Normalized source text: upper-case keyword + arguments (heredoc bodies excluded).
+    pub raw: String,
     pub kind: InstructionKind,
 }
 

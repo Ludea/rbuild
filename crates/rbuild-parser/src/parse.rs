@@ -19,7 +19,10 @@ impl<'a> Cursor<'a> {
 /// Parse a Dockerfile into its AST.
 pub fn parse(input: &str) -> Result<Dockerfile, ParseError> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let mut cursor = Cursor { lines: input.lines().collect(), pos: 0 };
+    let mut cursor = Cursor {
+        lines: input.lines().collect(),
+        pos: 0,
+    };
 
     let directives = parse_directives(&mut cursor)?;
     let escape = directives.escape_char();
@@ -35,7 +38,10 @@ pub fn parse(input: &str) -> Result<Dockerfile, ParseError> {
         instructions.push(parse_logical(&text, line, &mut cursor, escape)?);
     }
 
-    Ok(Dockerfile { directives, instructions })
+    Ok(Dockerfile {
+        directives,
+        instructions,
+    })
 }
 
 fn parse_directives(cursor: &mut Cursor) -> Result<Directives, ParseError> {
@@ -70,7 +76,9 @@ fn parse_directives(cursor: &mut Cursor) -> Result<Directives, ParseError> {
 /// `# name=value` -> (name, value).
 fn directive(line: &str) -> Option<(&str, &str)> {
     let rest = line.trim().strip_prefix('#')?.trim_start();
-    let end = rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len());
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
     let (name, after) = rest.split_at(end);
     if !name.chars().next()?.is_ascii_alphabetic() {
         return None;
@@ -130,14 +138,36 @@ fn parse_instruction(
     escape: char,
 ) -> Result<Instruction, ParseError> {
     const KNOWN: [&str; 18] = [
-        "FROM", "RUN", "CMD", "ENTRYPOINT", "COPY", "ADD", "ENV", "LABEL", "ARG", "WORKDIR", "USER",
-        "STOPSIGNAL", "MAINTAINER", "EXPOSE", "VOLUME", "SHELL", "HEALTHCHECK", "ONBUILD",
+        "FROM",
+        "RUN",
+        "CMD",
+        "ENTRYPOINT",
+        "COPY",
+        "ADD",
+        "ENV",
+        "LABEL",
+        "ARG",
+        "WORKDIR",
+        "USER",
+        "STOPSIGNAL",
+        "MAINTAINER",
+        "EXPOSE",
+        "VOLUME",
+        "SHELL",
+        "HEALTHCHECK",
+        "ONBUILD",
     ];
     if !KNOWN.contains(&keyword) {
-        return Err(ParseError::new(line, format!("unknown instruction: {keyword}")));
+        return Err(ParseError::new(
+            line,
+            format!("unknown instruction: {keyword}"),
+        ));
     }
     if rest.is_empty() {
-        return Err(ParseError::new(line, format!("{keyword} requires at least one argument")));
+        return Err(ParseError::new(
+            line,
+            format!("{keyword} requires at least one argument"),
+        ));
     }
 
     let kind = match keyword {
@@ -152,7 +182,11 @@ fn parse_instruction(
                 Command::Shell(_) => read_heredocs(rest, cursor, line)?,
                 Command::Exec(_) => Vec::new(),
             };
-            InstructionKind::Run(RunArgs { flags, command, heredocs })
+            InstructionKind::Run(RunArgs {
+                flags,
+                command,
+                heredocs,
+            })
         }
         "CMD" => InstructionKind::Cmd(parse_command(rest)),
         "ENTRYPOINT" => InstructionKind::Entrypoint(parse_command(rest)),
@@ -195,7 +229,11 @@ fn parse_instruction(
         _ => unreachable!("keyword checked against KNOWN"),
     };
 
-    Ok(Instruction { line, kind })
+    Ok(Instruction {
+        line,
+        raw: format!("{keyword} {rest}"),
+        kind,
+    })
 }
 
 /// Leading `--name[=value]` tokens.
@@ -205,14 +243,21 @@ fn take_flags(rest: &str) -> (Vec<Flag>, &str) {
     while let Some(after) = rest.strip_prefix("--") {
         let end = after.find(char::is_whitespace).unwrap_or(after.len());
         let token = &after[..end];
-        if !token.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        if !token
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        {
             break;
         }
         let (name, value) = match token.split_once('=') {
             Some((n, v)) => (n, Some(v.to_owned())),
             None => (token, None),
         };
-        flags.push(Flag { name: name.to_ascii_lowercase(), value });
+        flags.push(Flag {
+            name: name.to_ascii_lowercase(),
+            value,
+        });
         rest = after[end..].trim_start();
     }
     (flags, rest)
@@ -232,19 +277,29 @@ fn parse_from(rest: &str, line: usize) -> Result<FromArgs, ParseError> {
         match (flag.name.as_str(), flag.value) {
             ("platform", Some(v)) => platform = Some(v),
             (name, _) => {
-                return Err(ParseError::new(line, format!("unknown or invalid FROM flag: --{name}")))
+                return Err(ParseError::new(
+                    line,
+                    format!("unknown or invalid FROM flag: --{name}"),
+                ))
             }
         }
     }
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     match tokens.as_slice() {
-        [image] => Ok(FromArgs { platform, image: (*image).to_owned(), alias: None }),
+        [image] => Ok(FromArgs {
+            platform,
+            image: (*image).to_owned(),
+            alias: None,
+        }),
         [image, kw, alias] if kw.eq_ignore_ascii_case("as") => Ok(FromArgs {
             platform,
             image: (*image).to_owned(),
             alias: Some((*alias).to_owned()),
         }),
-        _ => Err(ParseError::new(line, "FROM requires either one or three arguments")),
+        _ => Err(ParseError::new(
+            line,
+            "FROM requires either one or three arguments",
+        )),
     }
 }
 
@@ -269,7 +324,12 @@ fn parse_copy(
         ));
     }
     let dest = paths.pop().expect("length checked above");
-    Ok(CopyArgs { flags, sources: paths, dest, heredocs })
+    Ok(CopyArgs {
+        flags,
+        sources: paths,
+        dest,
+        heredocs,
+    })
 }
 
 /// Split on unquoted whitespace, keeping quotes and escapes untouched.
@@ -317,18 +377,25 @@ fn parse_key_values(
     if !first.contains('=') {
         let value = rest[first_end..].trim();
         if value.is_empty() {
-            return Err(ParseError::new(line, format!("{keyword} must have two arguments")));
+            return Err(ParseError::new(
+                line,
+                format!("{keyword} must have two arguments"),
+            ));
         }
-        return Ok(vec![KeyValue { key: first.to_owned(), value: value.to_owned() }]);
+        return Ok(vec![KeyValue {
+            key: first.to_owned(),
+            value: value.to_owned(),
+        }]);
     }
 
     split_words(rest, escape)
         .map_err(|m| ParseError::new(line, m))?
         .into_iter()
         .map(|word| match word.split_once('=') {
-            Some((key, value)) if !key.is_empty() => {
-                Ok(KeyValue { key: key.to_owned(), value: value.to_owned() })
-            }
+            Some((key, value)) if !key.is_empty() => Ok(KeyValue {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            }),
             _ => Err(ParseError::new(
                 line,
                 format!("syntax error - can't find = in {word:?}. Must be of the form: name=value"),
@@ -344,11 +411,20 @@ fn parse_args(rest: &str, line: usize, escape: char) -> Result<Vec<ArgDecl>, Par
         .map(|word| {
             if let Some((name, default)) = word.split_once('=') {
                 if name.is_empty() {
-                    return Err(ParseError::new(line, format!("ARG has an empty name in {word:?}")));
+                    return Err(ParseError::new(
+                        line,
+                        format!("ARG has an empty name in {word:?}"),
+                    ));
                 }
-                return Ok(ArgDecl { name: name.to_owned(), default: Some(default.to_owned()) });
+                return Ok(ArgDecl {
+                    name: name.to_owned(),
+                    default: Some(default.to_owned()),
+                });
             }
-            Ok(ArgDecl { name: word, default: None })
+            Ok(ArgDecl {
+                name: word,
+                default: None,
+            })
         })
         .collect()
 }
@@ -360,12 +436,18 @@ fn parse_healthcheck(rest: &str, line: usize) -> Result<Healthcheck, ParseError>
     let (flags, rest) = take_flags(rest);
     let (word, command) = split_keyword(rest);
     if !word.eq_ignore_ascii_case("cmd") {
-        return Err(ParseError::new(line, "HEALTHCHECK requires NONE or CMD <command>"));
+        return Err(ParseError::new(
+            line,
+            "HEALTHCHECK requires NONE or CMD <command>",
+        ));
     }
     if command.is_empty() {
         return Err(ParseError::new(line, "HEALTHCHECK CMD requires a command"));
     }
-    Ok(Healthcheck::Cmd { flags, command: parse_command(command) })
+    Ok(Healthcheck::Cmd {
+        flags,
+        command: parse_command(command),
+    })
 }
 
 struct Marker {
@@ -439,7 +521,11 @@ fn read_heredocs(text: &str, cursor: &mut Cursor, line: usize) -> Result<Vec<Her
                     format!("unterminated heredoc, expected {:?}", marker.delimiter),
                 ));
             };
-            let physical = if marker.strip_tabs { physical.trim_start_matches('\t') } else { physical };
+            let physical = if marker.strip_tabs {
+                physical.trim_start_matches('\t')
+            } else {
+                physical
+            };
             if physical == marker.delimiter {
                 break;
             }
@@ -461,7 +547,12 @@ mod tests {
     use super::*;
 
     fn kinds(src: &str) -> Vec<InstructionKind> {
-        parse(src).unwrap().instructions.into_iter().map(|i| i.kind).collect()
+        parse(src)
+            .unwrap()
+            .instructions
+            .into_iter()
+            .map(|i| i.kind)
+            .collect()
     }
 
     fn one(src: &str) -> InstructionKind {
@@ -471,14 +562,21 @@ mod tests {
     }
 
     fn kv(key: &str, value: &str) -> KeyValue {
-        KeyValue { key: key.into(), value: value.into() }
+        KeyValue {
+            key: key.into(),
+            value: value.into(),
+        }
     }
 
     #[test]
     fn from_forms() {
         assert_eq!(
             one("FROM alpine:3.20"),
-            InstructionKind::From(FromArgs { platform: None, image: "alpine:3.20".into(), alias: None })
+            InstructionKind::From(FromArgs {
+                platform: None,
+                image: "alpine:3.20".into(),
+                alias: None
+            })
         );
         assert_eq!(
             one("from --platform=linux/arm64 rust:1 As build"),
@@ -539,12 +637,20 @@ mod tests {
 
     #[test]
     fn run_flags_and_exec_form() {
-        match one(r#"RUN --mount=type=cache,target=/root/.cache --network=none ["sh", "-c", "make"]"#) {
+        match one(
+            r#"RUN --mount=type=cache,target=/root/.cache --network=none ["sh", "-c", "make"]"#,
+        ) {
             InstructionKind::Run(r) => {
                 assert_eq!(r.flags.len(), 2);
                 assert_eq!(r.flags[0].name, "mount");
-                assert_eq!(r.flags[0].value.as_deref(), Some("type=cache,target=/root/.cache"));
-                assert_eq!(r.command, Command::Exec(vec!["sh".into(), "-c".into(), "make".into()]));
+                assert_eq!(
+                    r.flags[0].value.as_deref(),
+                    Some("type=cache,target=/root/.cache")
+                );
+                assert_eq!(
+                    r.command,
+                    Command::Exec(vec!["sh".into(), "-c".into(), "make".into()])
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -552,7 +658,10 @@ mod tests {
 
     #[test]
     fn invalid_json_falls_back_to_shell_form() {
-        assert_eq!(one("CMD [not json"), InstructionKind::Cmd(Command::Shell("[not json".into())));
+        assert_eq!(
+            one("CMD [not json"),
+            InstructionKind::Cmd(Command::Shell("[not json".into()))
+        );
         assert_eq!(
             one(r#"ENTRYPOINT ["a","b"]"#),
             InstructionKind::Entrypoint(Command::Exec(vec!["a".into(), "b".into()]))
@@ -583,7 +692,11 @@ mod tests {
     fn env_both_forms() {
         assert_eq!(
             one(r#"ENV A=1 B="two words" C='x y'"#),
-            InstructionKind::Env(vec![kv("A", "1"), kv("B", r#""two words""#), kv("C", "'x y'")])
+            InstructionKind::Env(vec![
+                kv("A", "1"),
+                kv("B", r#""two words""#),
+                kv("C", "'x y'")
+            ])
         );
         assert_eq!(
             one("ENV PATH /usr/bin:/bin and more"),
@@ -596,13 +709,25 @@ mod tests {
 
     #[test]
     fn label_and_arg() {
-        assert_eq!(one("LABEL a=b c=d"), InstructionKind::Label(vec![kv("a", "b"), kv("c", "d")]));
+        assert_eq!(
+            one("LABEL a=b c=d"),
+            InstructionKind::Label(vec![kv("a", "b"), kv("c", "d")])
+        );
         assert_eq!(
             one("ARG A B=2 C=\"x y\""),
             InstructionKind::Arg(vec![
-                ArgDecl { name: "A".into(), default: None },
-                ArgDecl { name: "B".into(), default: Some("2".into()) },
-                ArgDecl { name: "C".into(), default: Some("\"x y\"".into()) },
+                ArgDecl {
+                    name: "A".into(),
+                    default: None
+                },
+                ArgDecl {
+                    name: "B".into(),
+                    default: Some("2".into())
+                },
+                ArgDecl {
+                    name: "C".into(),
+                    default: Some("\"x y\"".into())
+                },
             ])
         );
     }
@@ -610,18 +735,39 @@ mod tests {
     #[test]
     fn simple_instructions() {
         assert_eq!(one("WORKDIR /app"), InstructionKind::Workdir("/app".into()));
-        assert_eq!(one("USER 1000:1000"), InstructionKind::User("1000:1000".into()));
-        assert_eq!(one("EXPOSE 80 443/tcp"), InstructionKind::Expose(vec!["80".into(), "443/tcp".into()]));
-        assert_eq!(one(r#"VOLUME ["/a", "/b"]"#), InstructionKind::Volume(vec!["/a".into(), "/b".into()]));
-        assert_eq!(one("VOLUME /a /b"), InstructionKind::Volume(vec!["/a".into(), "/b".into()]));
-        assert_eq!(one("STOPSIGNAL SIGKILL"), InstructionKind::StopSignal("SIGKILL".into()));
-        assert_eq!(one(r#"SHELL ["/bin/bash", "-c"]"#), InstructionKind::Shell(vec!["/bin/bash".into(), "-c".into()]));
+        assert_eq!(
+            one("USER 1000:1000"),
+            InstructionKind::User("1000:1000".into())
+        );
+        assert_eq!(
+            one("EXPOSE 80 443/tcp"),
+            InstructionKind::Expose(vec!["80".into(), "443/tcp".into()])
+        );
+        assert_eq!(
+            one(r#"VOLUME ["/a", "/b"]"#),
+            InstructionKind::Volume(vec!["/a".into(), "/b".into()])
+        );
+        assert_eq!(
+            one("VOLUME /a /b"),
+            InstructionKind::Volume(vec!["/a".into(), "/b".into()])
+        );
+        assert_eq!(
+            one("STOPSIGNAL SIGKILL"),
+            InstructionKind::StopSignal("SIGKILL".into())
+        );
+        assert_eq!(
+            one(r#"SHELL ["/bin/bash", "-c"]"#),
+            InstructionKind::Shell(vec!["/bin/bash".into(), "-c".into()])
+        );
         assert!(parse("SHELL /bin/bash").is_err());
     }
 
     #[test]
     fn healthcheck() {
-        assert_eq!(one("HEALTHCHECK NONE"), InstructionKind::Healthcheck(Healthcheck::None));
+        assert_eq!(
+            one("HEALTHCHECK NONE"),
+            InstructionKind::Healthcheck(Healthcheck::None)
+        );
         match one("HEALTHCHECK --interval=5s --retries=3 CMD curl -f http://localhost/") {
             InstructionKind::Healthcheck(Healthcheck::Cmd { flags, command }) => {
                 assert_eq!(flags.len(), 2);

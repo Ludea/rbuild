@@ -1,18 +1,20 @@
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::pull::PulledImage;
+use crate::pull::Layer;
 
+pub const OCI_LAYER_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const OCI_LAYER_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
-const OCI_LAYER_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
-const OCI_LAYER_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 
 pub fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -24,6 +26,18 @@ pub struct NewLayer {
     /// sha256 of the uncompressed tar, with the `sha256:` prefix.
     pub diff_id: String,
     pub created_by: String,
+}
+
+/// Compress a raw layer tar and compute its diff_id.
+pub fn compress_layer(raw: Vec<u8>, created_by: &str) -> Result<NewLayer> {
+    let diff_id = format!("sha256:{}", sha256_hex(&raw));
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw)?;
+    Ok(NewLayer {
+        tar_gz: enc.finish()?,
+        diff_id,
+        created_by: created_by.to_owned(),
+    })
 }
 
 fn normalize_media_type(mt: &str) -> &str {
@@ -54,48 +68,21 @@ impl LayoutWriter {
         Ok(hex)
     }
 
-    /// Write base layers, an optional new layer, config, manifest and index.
+    /// Write the layers (base first), the image config, the manifest and the index.
+    /// The caller keeps `config.rootfs.diff_ids` consistent with `layers`.
     /// Returns the manifest digest.
-    pub fn write_image(
-        &self,
-        base: &PulledImage,
-        new_layer: Option<&NewLayer>,
-        tag: &str,
-    ) -> Result<String> {
-        let mut layers: Vec<Value> = Vec::new();
-        for l in &base.layers {
+    pub fn write_image(&self, layers: &[Layer], config: &Value, tag: &str) -> Result<String> {
+        let mut descriptors: Vec<Value> = Vec::new();
+        for l in layers {
             let hex = self.put_blob(&l.data)?;
-            layers.push(json!({
+            descriptors.push(json!({
                 "mediaType": normalize_media_type(&l.media_type),
                 "digest": format!("sha256:{hex}"),
                 "size": l.data.len(),
             }));
         }
 
-        let mut config = base.config.clone();
-        if let Some(nl) = new_layer {
-            let hex = self.put_blob(&nl.tar_gz)?;
-            layers.push(json!({
-                "mediaType": OCI_LAYER_GZIP,
-                "digest": format!("sha256:{hex}"),
-                "size": nl.tar_gz.len(),
-            }));
-
-            config["rootfs"]["diff_ids"]
-                .as_array_mut()
-                .context("base config has no rootfs.diff_ids")?
-                .push(json!(nl.diff_id));
-            config
-                .as_object_mut()
-                .context("base config is not a JSON object")?
-                .entry("history")
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .context("config history is not an array")?
-                .push(json!({ "created_by": nl.created_by }));
-        }
-
-        let config_bytes = serde_json::to_vec(&config)?;
+        let config_bytes = serde_json::to_vec(config)?;
         let config_hex = self.put_blob(&config_bytes)?;
 
         let manifest = json!({
@@ -106,11 +93,10 @@ impl LayoutWriter {
                 "digest": format!("sha256:{config_hex}"),
                 "size": config_bytes.len(),
             },
-            "layers": layers,
+            "layers": descriptors,
         });
         let manifest_bytes = serde_json::to_vec(&manifest)?;
-        let manifest_hex = self.put_blob(&manifest_bytes)?;
-        let manifest_digest = format!("sha256:{manifest_hex}");
+        let manifest_digest = format!("sha256:{}", self.put_blob(&manifest_bytes)?);
 
         let index = json!({
             "schemaVersion": 2,

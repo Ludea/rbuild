@@ -23,6 +23,9 @@ fn spec_json(run: &RunSpec) -> Result<Value> {
     spec["process"]["env"] = json!(run.env);
     spec["process"]["cwd"] = json!(run.cwd);
     spec["process"]["terminal"] = json!(false);
+    if let Some((uid, gid)) = run.user {
+        spec["process"]["user"] = json!({ "uid": uid, "gid": gid });
+    }
 
     // Share the host network so RUN steps can reach the network.
     if let Some(ns) = spec["linux"]["namespaces"].as_array_mut() {

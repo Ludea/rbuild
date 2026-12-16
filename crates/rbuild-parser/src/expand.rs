@@ -43,7 +43,12 @@ struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     fn new(raw: &str, escape: char, lookup: Lookup<'a>) -> Self {
-        Self { chars: raw.chars().collect(), pos: 0, escape, lookup }
+        Self {
+            chars: raw.chars().collect(),
+            pos: 0,
+            escape,
+            lookup,
+        }
     }
 
     fn peek(&self) -> Option<char> {
@@ -175,7 +180,9 @@ impl<'a> Scanner<'a> {
             }
             out.push(c);
         }
-        Err(ExpandError("missing closing brace in variable expansion".into()))
+        Err(ExpandError(
+            "missing closing brace in variable expansion".into(),
+        ))
     }
 
     fn sub(&self, word: &str) -> Result<String, ExpandError> {
@@ -194,25 +201,43 @@ impl<'a> Scanner<'a> {
         if op.is_empty() {
             Ok(value.unwrap_or_default())
         } else if let Some(w) = op.strip_prefix(":-") {
-            if non_empty(&value) { Ok(value.unwrap_or_default()) } else { self.sub(w) }
+            if non_empty(&value) {
+                Ok(value.unwrap_or_default())
+            } else {
+                self.sub(w)
+            }
         } else if let Some(w) = op.strip_prefix('-') {
             match value {
                 Some(v) => Ok(v),
                 None => self.sub(w),
             }
         } else if let Some(w) = op.strip_prefix(":+") {
-            if non_empty(&value) { self.sub(w) } else { Ok(String::new()) }
+            if non_empty(&value) {
+                self.sub(w)
+            } else {
+                Ok(String::new())
+            }
         } else if let Some(w) = op.strip_prefix('+') {
-            if value.is_some() { self.sub(w) } else { Ok(String::new()) }
+            if value.is_some() {
+                self.sub(w)
+            } else {
+                Ok(String::new())
+            }
         } else if let Some(w) = op.strip_prefix(":?") {
-            if non_empty(&value) { Ok(value.unwrap_or_default()) } else { Err(self.unset(name, w)?) }
+            if non_empty(&value) {
+                Ok(value.unwrap_or_default())
+            } else {
+                Err(self.unset(name, w)?)
+            }
         } else if let Some(w) = op.strip_prefix('?') {
             match value {
                 Some(v) => Ok(v),
                 None => Err(self.unset(name, w)?),
             }
         } else if op.starts_with(['#', '%', '/']) {
-            Err(ExpandError(format!("unsupported substitution operator in ${{{inner}}}")))
+            Err(ExpandError(format!(
+                "unsupported substitution operator in ${{{inner}}}"
+            )))
         } else {
             Err(ExpandError(format!("bad substitution: ${{{inner}}}")))
         }
