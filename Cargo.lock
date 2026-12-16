@@ -1573,11 +1573,13 @@ name = "rbuild-build"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "rbuild-exec",
  "rbuild-image",
  "rbuild-parser",
  "serde_json",
  "tar",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -1589,6 +1591,7 @@ dependencies = [
  "rbuild-build",
  "rbuild-exec",
  "rbuild-image",
+ "rbuild-parser",
  "tokio",
 ]
 
@@ -1604,7 +1607,7 @@ dependencies = [
  "rbuild-image",
  "serde_json",
  "tar",
- "walkdir",
+ "walkdir 3.1.1",
  "xattr",
 ]
 
@@ -2380,6 +2383,16 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "walkdir"
+version = "2.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
+dependencies = [
+ "same-file",
+ "winapi-util",
+]
 
 [[package]]
 name = "walkdir"
