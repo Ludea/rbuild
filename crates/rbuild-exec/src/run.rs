@@ -77,7 +77,9 @@ pub fn run_in_bundle(bundle: &Path, state_root: &Path, id: &str, run: &RunSpec) 
     // it is reparented to us and we can collect its exit status.
     prctl::set_child_subreaper(true).context("PR_SET_CHILD_SUBREAPER failed")?;
 
-    let mut container = ContainerBuilder::new(id.to_owned(), SyscallType::default())
+    // libcontainer >= 0.6 returns the container plus an optional fd; keep the fd
+    // alive until the container is done (it is unused with terminal = false).
+    let (mut container, _extra_fd) = ContainerBuilder::new(id.to_owned(), SyscallType::default())
         .with_root_path(state_root)?
         .as_init(bundle)
         .with_systemd(false)
