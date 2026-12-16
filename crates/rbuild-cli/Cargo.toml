@@ -13,4 +13,5 @@ clap = { version = "4", features = ["derive"] }
 rbuild-build = { path = "../rbuild-build" }
 rbuild-exec = { path = "../rbuild-exec" }
 rbuild-image = { path = "../rbuild-image" }
+rbuild-parserc= { path = "../rbuild-parser" }
 tokio = { version = "1", features = ["rt", "macros"] }
