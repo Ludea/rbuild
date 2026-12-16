@@ -4,6 +4,7 @@ members = [
     "crates/rbuild-image",
     "crates/rbuild-exec",
     "crates/rbuild-cli",
+    "crates/rbuild-parser",
 ]
 
 [workspace.package]
