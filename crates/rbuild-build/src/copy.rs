@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
-use rbuild_image::layout::{compress_layer, NewLayer};
+use rbuild_image::layout::{compress_layer, sha256_file, sha256_hex, NewLayer};
 use walkdir::WalkDir;
 
 use crate::{
@@ -164,6 +164,8 @@ struct Emitter<'a> {
     tar: tar::Builder<Vec<u8>>,
     /// Directories already in the layer.
     dirs: BTreeSet<String>,
+    /// Content key material: everything but mtimes.
+    key: Vec<u8>,
 }
 
 impl Emitter<'_> {
@@ -176,6 +178,15 @@ impl Emitter<'_> {
         h.set_mtime(mtime);
         h.set_size(size);
         h
+    }
+
+    /// Record an entry in the content key (mtimes are excluded on purpose).
+    fn note(&mut self, kind: &str, rel: &str, mode: u32, extra: &str) {
+        let line = format!(
+            "{kind}\0{rel}\0{mode:o}\0{}:{}\0{extra}\n",
+            self.owner.0, self.owner.1
+        );
+        self.key.extend_from_slice(line.as_bytes());
     }
 
     fn mode_for(&self, source_mode: u32) -> u32 {
@@ -194,6 +205,7 @@ impl Emitter<'_> {
         let mut h = self.header(tar::EntryType::Directory, mode, mtime, 0);
         self.tar.append_data(&mut h, rel, io::empty())?;
         self.dirs.insert(rel.to_owned());
+        self.note("dir", rel, mode, "");
         Ok(())
     }
 
@@ -210,6 +222,8 @@ impl Emitter<'_> {
 
     fn emit_file(&mut self, rel: &str, src: &Path, meta: &fs::Metadata) -> Result<()> {
         let mode = self.mode_for(mode_of(meta));
+        let digest = sha256_file(src)?;
+        self.note("file", rel, mode, &digest);
         let mut h = self.header(tar::EntryType::Regular, mode, mtime_of(meta), meta.len());
         let file = fs::File::open(src).with_context(|| format!("cannot read {}", src.display()))?;
         self.tar.append_data(&mut h, rel, file)?;
@@ -218,6 +232,7 @@ impl Emitter<'_> {
 
     fn emit_symlink(&mut self, rel: &str, src: &Path, meta: &fs::Metadata) -> Result<()> {
         let target = fs::read_link(src)?;
+        self.note("link", rel, 0o777, &target.to_string_lossy());
         let mut h = self.header(tar::EntryType::Symlink, 0o777, mtime_of(meta), 0);
         self.tar.append_link(&mut h, rel, target)?;
         Ok(())
@@ -225,6 +240,7 @@ impl Emitter<'_> {
 
     fn emit_inline(&mut self, rel: &str, content: &str) -> Result<()> {
         let mode = self.mode_for(0o644);
+        self.note("inline", rel, mode, &sha256_hex(content.as_bytes()));
         let mut h = self.header(tar::EntryType::Regular, mode, 0, content.len() as u64);
         self.tar.append_data(&mut h, rel, content.as_bytes())?;
         Ok(())
@@ -232,6 +248,9 @@ impl Emitter<'_> {
 
     /// Re-emit the entries of a local archive under `dest`.
     fn emit_archive(&mut self, archive: &Path, dest: &str, owner_given: bool) -> Result<()> {
+        let digest = sha256_file(archive)?;
+        let mode = self.mode.unwrap_or(0);
+        self.note("archive", dest, mode, &digest);
         let mut head = [0u8; 2];
         let n = fs::File::open(archive)?.read(&mut head)?;
         let file = fs::File::open(archive)?;
@@ -294,8 +313,16 @@ impl Emitter<'_> {
     }
 }
 
-/// Resolve the sources, apply Docker's destination rules and build the layer.
+/// Same as [`build_copy_layer_keyed`], without the content key.
+#[cfg(test)]
 pub fn build_copy_layer(job: &CopyJob) -> Result<NewLayer> {
+    Ok(build_copy_layer_keyed(job)?.0)
+}
+
+/// Resolve the sources, apply Docker's destination rules and build the layer.
+/// Also returns a content key (paths, modes, owners, file digests; no mtimes) used
+/// by the build cache: it only changes when what ends up in the image changes.
+pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
     let mut items: Vec<Item> = Vec::new();
     let mut has_glob = false;
 
@@ -355,6 +382,7 @@ pub fn build_copy_layer(job: &CopyJob) -> Result<NewLayer> {
         mode: job.mode,
         tar: tar::Builder::new(Vec::new()),
         dirs: BTreeSet::new(),
+        key: Vec::new(),
     };
     let has_negation = job.ignore.is_some_and(|ig| ig.has_negation());
 
@@ -431,7 +459,11 @@ pub fn build_copy_layer(job: &CopyJob) -> Result<NewLayer> {
         }
     }
 
-    compress_layer(em.tar.into_inner()?, job.created_by)
+    let content_key = sha256_hex(&em.key);
+    Ok((
+        compress_layer(em.tar.into_inner()?, job.created_by)?,
+        content_key,
+    ))
 }
 
 #[cfg(test)]
@@ -549,6 +581,31 @@ mod tests {
         let mut j = job(&dir, &src, &["sub"], "/app");
         j.ignore = Some(&ig);
         assert!(build_copy_layer(&j).is_err());
+    }
+
+    #[test]
+    fn content_key_ignores_mtime_but_not_content() {
+        let dir = scratch("key");
+        let src = dir.join("src");
+        let (_, k1) = build_copy_layer_keyed(&job(&dir, &src, &["."], "/app")).unwrap();
+
+        let f = fs::File::options()
+            .write(true)
+            .open(src.join("a.txt"))
+            .unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let (_, k2) = build_copy_layer_keyed(&job(&dir, &src, &["."], "/app")).unwrap();
+        assert_eq!(k1, k2);
+
+        fs::write(src.join("a.txt"), "changed").unwrap();
+        let (_, k3) = build_copy_layer_keyed(&job(&dir, &src, &["."], "/app")).unwrap();
+        assert_ne!(k1, k3);
+
+        let mut owned = job(&dir, &src, &["."], "/app");
+        owned.owner = Some((1, 1));
+        let (_, k4) = build_copy_layer_keyed(&owned).unwrap();
+        assert_ne!(k3, k4);
     }
 
     #[test]

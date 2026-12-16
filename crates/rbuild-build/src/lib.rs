@@ -8,8 +8,13 @@
 //! HEALTHCHECK, MAINTAINER, ONBUILD (triggers of the base image are executed).
 //! Only the stages the target depends on are built.
 //!
-//! Not yet: remote ADD sources, RUN --mount/--network, build cache.
+//! RUN layers are cached (see `BuildOptions::cache_dir`): the key chains the
+//! filesystem so far with the command, its environment, working directory and user;
+//! COPY contributes a content key that ignores mtimes.
+//!
+//! Not yet: remote ADD sources, RUN --mount/--network, cache pruning.
 
+mod cache;
 mod copy;
 mod glob;
 mod ignore;
@@ -33,6 +38,7 @@ use rbuild_parser::{expand::expand_word, parse, Dockerfile, Instruction, Stage, 
 use serde_json::{json, Value};
 
 use crate::{
+    cache::Cache,
     ignore::Ignore,
     stage::{classify_from, copy_from, Ctx, FromRef},
     state::State,
@@ -50,6 +56,10 @@ pub struct BuildOptions {
     pub target: Option<String>,
     /// Scratch directory, removed at the end of the build. Requires root for RUN.
     pub work_dir: PathBuf,
+    /// Directory of the RUN layer cache; `None` disables caching.
+    pub cache_dir: Option<PathBuf>,
+    /// Print each instruction (and cache hits) on stderr.
+    pub verbose: bool,
 }
 
 /// Build the target stage and write the image to `out` (OCI layout).
@@ -89,6 +99,7 @@ pub async fn build(df: &Dockerfile, opts: &BuildOptions, out: &Path, tag: &str) 
         escape,
         global,
         ignore: Ignore::parse(opts.dockerignore.as_deref().unwrap_or("")),
+        cache: opts.cache_dir.as_deref().map(Cache::open).transpose()?,
         work: work.clone(),
         names: stages.stages.iter().map(|s| s.name.clone()).collect(),
         done: BTreeMap::new(),
@@ -113,6 +124,7 @@ struct Build<'a> {
     escape: char,
     global: BTreeMap<String, String>,
     ignore: Ignore,
+    cache: Option<Cache>,
     work: PathBuf,
     names: Vec<Option<String>>,
     done: BTreeMap<usize, StageDone>,
@@ -229,11 +241,13 @@ impl Build<'_> {
             unpack_layer(&layer.media_type, &layer.data, &rootfs)?;
         }
 
+        let state = State::from_config(base.config);
+        let chain = state.base_chain();
         let mut ctx = Ctx {
             escape: self.escape,
             build_args: self.opts.build_args.clone(),
             global: self.global.clone(),
-            state: State::from_config(base.config),
+            state,
             layers: base.layers,
             rootfs,
             work: stage_work,
@@ -248,6 +262,9 @@ impl Build<'_> {
                 .collect(),
             ext_roots: self.ext_roots.clone(),
             current: idx,
+            chain,
+            cache: self.cache.clone(),
+            verbose: self.opts.verbose,
         };
 
         // Triggers inherited from the base image run before the stage's own instructions.

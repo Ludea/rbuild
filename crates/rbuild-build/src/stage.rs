@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf
 use anyhow::{bail, Context, Result};
 use rbuild_exec::step::{run_step, RunSpec};
 use rbuild_image::{
-    layout::{compress_layer, NewLayer, OCI_LAYER_GZIP},
+    layout::{compress_layer, sha256_hex, NewLayer, OCI_LAYER_GZIP},
     pull::Layer,
     unpack::unpack_layer,
 };
@@ -16,7 +16,8 @@ use rbuild_parser::{
 use serde_json::{json, Map, Value};
 
 use crate::{
-    copy::{build_copy_layer, CopyJob, Source},
+    cache::Cache,
+    copy::{build_copy_layer_keyed, CopyJob, Source},
     ignore::Ignore,
     state::State,
     util::{is_lone_heredoc, join_posix, parse_duration_ns, resolve_chown, resolve_user},
@@ -78,6 +79,11 @@ pub struct Ctx {
     /// Root filesystems of external images used by `COPY --from=<image>`.
     pub ext_roots: BTreeMap<String, PathBuf>,
     pub current: usize,
+    /// Cache key of the filesystem built so far (changes with every layer).
+    pub chain: String,
+    pub cache: Option<Cache>,
+    /// Print each instruction as it is executed.
+    pub verbose: bool,
 }
 
 impl Ctx {
@@ -106,6 +112,11 @@ impl Ctx {
         }
     }
 
+    /// Fold a filesystem change into the cache key.
+    fn advance_chain(&mut self, kind: &str, input: &str) {
+        self.chain = sha256_hex(format!("{}\0{kind}\0{input}", self.chain).as_bytes());
+    }
+
     fn push_layer(&mut self, layer: NewLayer, created_by: &str) {
         self.state.add_layer(&layer.diff_id, created_by);
         self.layers.push(Layer {
@@ -116,6 +127,9 @@ impl Ctx {
 
     pub fn exec(&mut self, inst: &Instruction) -> Result<()> {
         let raw = inst.raw.as_str();
+        if self.verbose {
+            eprintln!("[{}] {raw}", self.current);
+        }
         match &inst.kind {
             InstructionKind::From(_) => bail!("FROM is not allowed inside a stage"),
 
@@ -148,7 +162,10 @@ impl Ctx {
                 self.state.workdir = abs.clone();
                 self.state.cfg_set("WorkingDir", json!(abs));
                 match self.ensure_dir(&abs, raw)? {
-                    Some(layer) => self.push_layer(layer, raw),
+                    Some(layer) => {
+                        self.advance_chain("WORKDIR", &layer.diff_id);
+                        self.push_layer(layer, raw);
+                    }
                     None => self.state.push_history(raw, true),
                 }
             }
@@ -381,13 +398,42 @@ impl Ctx {
             },
         };
 
-        self.step += 1;
-        let step_dir = self.work.join(format!("step-{}", self.step));
-        let layer = run_step(&self.rootfs, &step_dir, &spec, raw)?;
-        // Make the rootfs reflect the new layer so the next step starts from it.
-        unpack_layer(OCI_LAYER_GZIP, &layer.tar_gz, &self.rootfs)?;
-        let _ = fs::remove_dir_all(&step_dir);
+        // The key covers the filesystem so far and everything the command depends on.
+        let key = sha256_hex(
+            format!(
+                "{}\0RUN\0{}\0{}\0{}\0{}",
+                self.chain,
+                spec.args.join("\x1f"),
+                spec.env.join("\x1f"),
+                spec.cwd,
+                self.state.user
+            )
+            .as_bytes(),
+        );
 
+        let layer = match self.cache.as_ref().and_then(|cache| cache.get(&key)) {
+            Some(layer) => {
+                if self.verbose {
+                    eprintln!("    cached");
+                }
+                layer
+            }
+            None => {
+                self.step += 1;
+                let step_dir = self.work.join(format!("step-{}", self.step));
+                let layer = run_step(&self.rootfs, &step_dir, &spec, raw)?;
+                let _ = fs::remove_dir_all(&step_dir);
+                // The cache is best effort: a failed write is not a build failure.
+                if let Some(cache) = &self.cache {
+                    let _ = cache.put(&key, &layer);
+                }
+                layer
+            }
+        };
+
+        // Make the rootfs reflect the layer so the next step starts from it.
+        unpack_layer(OCI_LAYER_GZIP, &layer.tar_gz, &self.rootfs)?;
+        self.chain = key;
         self.push_layer(layer, raw);
         Ok(())
     }
@@ -468,9 +514,10 @@ impl Ctx {
             rootfs: &self.rootfs,
             created_by: raw,
         };
-        let layer = build_copy_layer(&job)?;
+        let (layer, content_key) = build_copy_layer_keyed(&job)?;
 
         unpack_layer(OCI_LAYER_GZIP, &layer.tar_gz, &self.rootfs)?;
+        self.advance_chain("COPY", &content_key);
         self.push_layer(layer, raw);
         Ok(())
     }

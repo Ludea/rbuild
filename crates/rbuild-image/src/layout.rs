@@ -16,17 +16,35 @@ const OCI_LAYER_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 
-pub fn sha256_hex(data: &[u8]) -> String {
+fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
     // Manual hex: the digest type of recent sha2 releases has no LowerHex impl.
-    Sha256::digest(data)
-        .as_slice()
-        .iter()
-        .fold(String::new(), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    to_hex(Sha256::digest(data).as_slice())
+}
+
+/// sha256 of a file, read in chunks.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(to_hex(hasher.finalize().as_slice()))
 }
 
 /// A layer produced locally (e.g. by a RUN instruction).

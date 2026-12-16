@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use rbuild_image::layout::sha256_hex;
 use serde_json::{json, Map, Value};
 
 /// Mutable state of one stage while it is built: the OCI image config under
@@ -68,6 +69,16 @@ impl State {
             shell,
             cmd_set: false,
         }
+    }
+
+    /// Cache key of the filesystem this state starts from: the layer contents
+    /// (diff_ids), not the metadata, so config-only changes keep the cache valid.
+    pub fn base_chain(&self) -> String {
+        let ids: Vec<&str> = self.config["rootfs"]["diff_ids"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        sha256_hex(format!("base:{}", ids.join(",")).as_bytes())
     }
 
     pub fn env_get(&self, name: &str) -> Option<String> {
@@ -208,6 +219,19 @@ mod tests {
             s.config["history"][1],
             json!({ "created_by": "ENV A=1", "empty_layer": true })
         );
+    }
+
+    #[test]
+    fn base_chain_depends_on_layers_only() {
+        let a = State::from_config(
+            json!({ "rootfs": { "diff_ids": ["sha256:1"] }, "config": { "Env": ["A=1"] } }),
+        );
+        let b = State::from_config(
+            json!({ "rootfs": { "diff_ids": ["sha256:1"] }, "config": { "Env": ["A=2"] } }),
+        );
+        let c = State::from_config(json!({ "rootfs": { "diff_ids": ["sha256:1", "sha256:2"] } }));
+        assert_eq!(a.base_chain(), b.base_chain());
+        assert_ne!(a.base_chain(), c.base_chain());
     }
 
     #[test]

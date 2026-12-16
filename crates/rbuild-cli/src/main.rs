@@ -32,6 +32,23 @@ struct Cli {
     /// Scratch directory, removed after the build
     #[arg(long, default_value = "/var/lib/rbuild")]
     work: PathBuf,
+    /// Directory of the RUN layer cache (default: ~/.cache/rbuild)
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    /// Disable the build cache
+    #[arg(long)]
+    no_cache: bool,
+    /// Do not print the executed instructions
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+fn default_cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("/var/cache"))
+        .join("rbuild")
 }
 
 fn parse_key_value(s: &str) -> Result<(String, String), String> {
@@ -64,6 +81,12 @@ async fn main() -> Result<()> {
         build_args: cli.build_args.into_iter().collect::<BTreeMap<_, _>>(),
         target: cli.target,
         work_dir: cli.work,
+        cache_dir: if cli.no_cache {
+            None
+        } else {
+            Some(cli.cache_dir.unwrap_or_else(default_cache_dir))
+        },
+        verbose: !cli.quiet,
     };
     let digest = build(&dockerfile, &options, &cli.out, &cli.tag).await?;
     println!("wrote {} ({digest})", cli.out.display());
