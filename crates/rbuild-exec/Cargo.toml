@@ -12,6 +12,5 @@ oci-spec = "0.10"
 rbuild-image = { path = "../rbuild-image" }
 serde_json = "1"
 tar = "0.4"
-ureq = "3"
 walkdir = "3"
 xattr = "1"
