@@ -86,7 +86,7 @@ fn spec_json(run: &RunSpec) -> Result<Value> {
     Ok(spec)
 }
 
-const ALL_CAPABILITIES: [&str; 41] = [
+const ALL_CAPABILITIES: &[&str] = &[
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",
     "CAP_DAC_READ_SEARCH",
