@@ -1,10 +1,13 @@
 use std::{
     fs,
+    os::unix::fs::MetadataExt,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
+use rbuild_image::layout::{sha256_file, sha256_hex};
+use walkdir::WalkDir;
 
 /// Collapse `.`, `..` and repeated slashes; the result is always absolute.
 pub fn normalize_posix(path: &str) -> String {
@@ -141,6 +144,79 @@ pub fn resolve_chown(rootfs: &Path, spec: &str) -> Result<(u32, u32)> {
     Ok((uid, gid))
 }
 
+/// Size with an optional 1024-based unit: `2048`, `100k`, `512m`, `10G`, `1GiB`.
+pub fn parse_size(s: &str) -> Result<u64> {
+    let t = s.trim();
+    let split = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (number, unit) = t.split_at(split);
+    let n: u64 = number
+        .parse()
+        .with_context(|| format!("invalid size {s:?}"))?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let factor: u64 = match unit.trim_end_matches('b').trim_end_matches('i') {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        "t" => 1 << 40,
+        _ => bail!("invalid size {s:?}"),
+    };
+    n.checked_mul(factor)
+        .with_context(|| format!("size {s:?} is too large"))
+}
+
+/// Recursive copy of a file or directory tree (modes kept, owners not).
+pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    if fs::symlink_metadata(src)?.is_file() {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, dst)?;
+        return Ok(());
+    }
+
+    fs::create_dir_all(dst)?;
+    for entry in WalkDir::new(src).min_depth(1).sort_by_file_name() {
+        let entry = entry?;
+        let target = dst.join(entry.path().strip_prefix(src)?);
+        let file_type = entry.file_type();
+        if file_type.is_dir() {
+            fs::create_dir_all(&target)?;
+            fs::set_permissions(&target, entry.metadata()?.permissions())?;
+        } else if file_type.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Digest of a file or of a whole tree (paths, modes, contents, link targets;
+/// no mtimes).
+pub fn hash_tree(path: &Path) -> Result<String> {
+    if fs::symlink_metadata(path)?.is_file() {
+        return sha256_file(path);
+    }
+
+    let mut material = Vec::new();
+    for entry in WalkDir::new(path).min_depth(1).sort_by_file_name() {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(path)?;
+        let file_type = entry.file_type();
+        let extra = if file_type.is_symlink() {
+            fs::read_link(entry.path())?.to_string_lossy().into_owned()
+        } else if file_type.is_file() {
+            sha256_file(entry.path())?
+        } else {
+            String::new()
+        };
+        let mode = entry.metadata()?.mode() & 0o7777;
+        material.extend_from_slice(format!("{}\0{mode:o}\0{extra}\n", rel.display()).as_bytes());
+    }
+    Ok(sha256_hex(&material))
+}
+
 /// Current UTC time as RFC 3339, or `SOURCE_DATE_EPOCH` when set.
 pub fn now_rfc3339() -> String {
     let secs = std::env::var("SOURCE_DATE_EPOCH")
@@ -208,6 +284,41 @@ mod tests {
         assert_eq!(join_posix("/app", "src"), "/app/src");
         assert_eq!(join_posix("/app", "../etc"), "/etc");
         assert_eq!(join_posix("/app", "/abs/"), "/abs");
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("2048").unwrap(), 2048);
+        assert_eq!(parse_size("100k").unwrap(), 100 * 1024);
+        assert_eq!(parse_size("10G").unwrap(), 10 << 30);
+        assert_eq!(parse_size("1GiB").unwrap(), 1 << 30);
+        assert_eq!(parse_size("5MB").unwrap(), 5 << 20);
+        assert!(parse_size("").is_err());
+        assert!(parse_size("12x").is_err());
+    }
+
+    #[test]
+    fn tree_copy_and_hash() {
+        let dir = std::env::temp_dir().join(format!("rbuild-tree-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a/sub")).unwrap();
+        fs::write(dir.join("a/f.txt"), "one").unwrap();
+        fs::write(dir.join("a/sub/g.txt"), "two").unwrap();
+        std::os::unix::fs::symlink("f.txt", dir.join("a/link")).unwrap();
+
+        copy_tree(&dir.join("a"), &dir.join("b")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("b/sub/g.txt")).unwrap(), "two");
+        assert_eq!(
+            fs::read_link(dir.join("b/link")).unwrap().to_string_lossy(),
+            "f.txt"
+        );
+
+        let h1 = hash_tree(&dir.join("a")).unwrap();
+        assert_eq!(h1, hash_tree(&dir.join("b")).unwrap());
+        fs::write(dir.join("b/f.txt"), "changed").unwrap();
+        assert_ne!(h1, hash_tree(&dir.join("b")).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

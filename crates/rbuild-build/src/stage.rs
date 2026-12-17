@@ -3,29 +3,47 @@
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
 use anyhow::{bail, Context, Result};
-use rbuild_exec::step::{run_step, RunSpec};
+use rbuild_exec::step::{run_step, MountSpec, RunSpec};
 use rbuild_image::{
     layout::{compress_layer, sha256_hex, NewLayer, OCI_LAYER_GZIP},
     pull::Layer,
     unpack::unpack_layer,
 };
 use rbuild_parser::{
-    expand::{expand_word, expand_words},
+    expand::{expand_text, expand_word, expand_words},
     ArgDecl, Command, CopyArgs, Healthcheck, Instruction, InstructionKind, RunArgs,
 };
 use serde_json::{json, Map, Value};
 
 use crate::{
-    cache::Cache,
-    copy::{build_copy_layer_keyed, CopyJob, Source},
+    cache::{Cache, Cached},
+    copy::{build_copy_layer_keyed, parse_chmod, CopyJob, Source},
     ignore::Ignore,
+    mounts::{self, parse_mount, MountEnv, MountOpts, Resolved, SecretSource},
     state::State,
     util::{is_lone_heredoc, join_posix, parse_duration_ns, resolve_chown, resolve_user},
 };
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// What `COPY --from=<x>` refers to.
+/// Where a shebang heredoc script is mounted inside the RUN container.
+const SCRIPT_TARGET: &str = "/dev/.rbuild-script";
+
+/// Build args that reach every RUN without being declared.
+const PROXY_ARGS: [&str; 10] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "FTP_PROXY",
+    "ftp_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// What `COPY --from=<x>` / `RUN --mount=from=<x>` refers to.
 pub enum FromRef {
     Stage(usize),
     External(String),
@@ -47,23 +65,56 @@ pub fn classify_from(reference: &str, names: &[Option<String>], current: usize) 
     }
 }
 
-/// The `--from` value of a COPY/ADD instruction, if any (raw, not expanded).
-pub fn copy_from(inst: &Instruction) -> Option<&str> {
+/// Stages and images an instruction reads from: `COPY/ADD --from` and
+/// `RUN --mount=from=` (raw values, not expanded).
+pub fn source_refs(inst: &Instruction) -> Vec<String> {
     match &inst.kind {
         InstructionKind::Copy(args) | InstructionKind::Add(args) => args
             .flags
             .iter()
-            .find(|f| f.name == "from")
-            .and_then(|f| f.value.as_deref()),
-        _ => None,
+            .filter(|f| f.name == "from")
+            .filter_map(|f| f.value.clone())
+            .collect(),
+        InstructionKind::Run(run) => run
+            .flags
+            .iter()
+            .filter(|f| f.name == "mount")
+            .filter_map(|f| f.value.as_deref())
+            .filter_map(|v| parse_mount(v, &|s: &str| -> Result<String> { Ok(s.to_owned()) }).ok())
+            .filter_map(|m| m.from)
+            .collect(),
+        _ => Vec::new(),
     }
+}
+
+fn parse_flag_bool(value: &str) -> Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => bail!("invalid boolean {other:?}"),
+    }
+}
+
+fn is_git_source(source: &str) -> bool {
+    source.ends_with(".git")
+        || source.contains(".git#")
+        || source.starts_with("git@")
+        || source.starts_with("git://")
+        || source.starts_with("ssh://")
+}
+
+/// `RUN` flags once parsed.
+struct RunOptions {
+    mounts: Vec<MountOpts>,
+    network_none: bool,
+    insecure: bool,
 }
 
 /// Mutable state while building one stage.
 pub struct Ctx {
     pub escape: char,
     pub build_args: BTreeMap<String, String>,
-    /// Resolved ARG declared before the first FROM.
+    /// Resolved ARG declared before the first FROM (and predefined platform args).
     pub global: BTreeMap<String, String>,
     pub state: State,
     pub layers: Vec<Layer>,
@@ -76,7 +127,7 @@ pub struct Ctx {
     pub stage_names: Vec<Option<String>>,
     /// Root filesystems of the stages already built.
     pub stage_roots: BTreeMap<usize, PathBuf>,
-    /// Root filesystems of external images used by `COPY --from=<image>`.
+    /// Root filesystems of external images used by `--from=<image>`.
     pub ext_roots: BTreeMap<String, PathBuf>,
     pub current: usize,
     /// Cache key of the filesystem built so far (changes with every layer).
@@ -84,6 +135,14 @@ pub struct Ctx {
     pub cache: Option<Cache>,
     /// Print each instruction as it is executed.
     pub verbose: bool,
+    /// Number of `layers` already unpacked in `rootfs`: layers are only unpacked
+    /// when something needs the filesystem (a cache miss, a COPY...).
+    pub applied: usize,
+    pub secrets: BTreeMap<String, SecretSource>,
+    pub ssh_sock: Option<PathBuf>,
+    pub allow_insecure: bool,
+    /// Directory of the persistent `RUN --mount=type=cache` directories.
+    pub mount_cache_dir: PathBuf,
 }
 
 impl Ctx {
@@ -125,6 +184,24 @@ impl Ctx {
         });
     }
 
+    /// Unpack the layers that are not in the rootfs yet.
+    pub fn materialize(&mut self) -> Result<()> {
+        for layer in &self.layers[self.applied..] {
+            unpack_layer(&layer.media_type, &layer.data, &self.rootfs)?;
+        }
+        self.applied = self.layers.len();
+        Ok(())
+    }
+
+    /// Called once the last instruction ran; `keep_rootfs` when another stage
+    /// reads this stage's filesystem.
+    pub fn finish(&mut self, keep_rootfs: bool) -> Result<()> {
+        if keep_rootfs {
+            self.materialize()?;
+        }
+        Ok(())
+    }
+
     pub fn exec(&mut self, inst: &Instruction) -> Result<()> {
         let raw = inst.raw.as_str();
         if self.verbose {
@@ -161,13 +238,7 @@ impl Ctx {
                 let abs = join_posix(&self.state.workdir, &self.expand(path)?);
                 self.state.workdir = abs.clone();
                 self.state.cfg_set("WorkingDir", json!(abs));
-                match self.ensure_dir(&abs, raw)? {
-                    Some(layer) => {
-                        self.advance_chain("WORKDIR", &layer.diff_id);
-                        self.push_layer(layer, raw);
-                    }
-                    None => self.state.push_history(raw, true),
-                }
+                self.workdir_step(raw, &abs)?;
             }
 
             InstructionKind::User(user) => {
@@ -304,6 +375,39 @@ impl Ctx {
         Ok(Value::Object(obj))
     }
 
+    /// WORKDIR: creates the directory; the result (a layer, or "nothing to do") is cached.
+    fn workdir_step(&mut self, raw: &str, abs: &str) -> Result<()> {
+        let key = sha256_hex(format!("{}\0WORKDIR\0{abs}", self.chain).as_bytes());
+        match self.cache.as_ref().and_then(|cache| cache.get(&key)) {
+            Some(Cached::Layer(layer)) => {
+                self.chain = key;
+                self.push_layer(layer, raw);
+            }
+            Some(Cached::Empty) => self.state.push_history(raw, true),
+            None => {
+                self.materialize()?;
+                match self.ensure_dir(abs, raw)? {
+                    Some(layer) => {
+                        if let Some(cache) = &self.cache {
+                            let _ = cache.put(&key, &layer);
+                        }
+                        self.chain = key;
+                        self.push_layer(layer, raw);
+                        // ensure_dir already created the directories in the rootfs.
+                        self.applied = self.layers.len();
+                    }
+                    None => {
+                        if let Some(cache) = &self.cache {
+                            let _ = cache.put_empty(&key);
+                        }
+                        self.state.push_history(raw, true);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Create `abs` in the rootfs; returns a layer holding the directories that
     /// did not exist, or `None` when everything was already there.
     fn ensure_dir(&mut self, abs: &str, created_by: &str) -> Result<Option<NewLayer>> {
@@ -337,22 +441,24 @@ impl Ctx {
         Ok(Some(compress_layer(tar.into_inner()?, created_by)?))
     }
 
-    fn run_script(&self, run: &RunArgs) -> Result<Vec<String>> {
+    /// The command line of a RUN, and the body of a shebang heredoc script when
+    /// the command is to execute that script.
+    fn run_script(&self, run: &RunArgs) -> Result<(Vec<String>, Option<String>)> {
         let text = match &run.command {
-            Command::Exec(args) => return Ok(args.clone()),
+            Command::Exec(args) => return Ok((args.clone(), None)),
             Command::Shell(text) => text,
         };
         if run.heredocs.is_empty() {
-            return Ok(self.shell_args(text));
+            return Ok((self.shell_args(text), None));
         }
 
         // `RUN <<EOF ... EOF`: the body is the script.
         if run.heredocs.len() == 1 && is_lone_heredoc(text, &run.heredocs[0].delimiter) {
             let body = &run.heredocs[0].content;
             if body.starts_with("#!") {
-                bail!("heredoc scripts with a shebang are not supported yet");
+                return Ok((vec![SCRIPT_TARGET.to_owned()], Some(body.clone())));
             }
-            return Ok(self.shell_args(body));
+            return Ok((self.shell_args(body), None));
         }
 
         // Otherwise let the shell read the bodies inline after the command line.
@@ -362,7 +468,7 @@ impl Ctx {
             script.push_str(&h.delimiter);
             script.push('\n');
         }
-        Ok(self.shell_args(&script))
+        Ok((self.shell_args(&script), None))
     }
 
     fn run_env(&self) -> Vec<String> {
@@ -377,52 +483,111 @@ impl Ctx {
                 env.push(format!("{k}={v}"));
             }
         }
+        // Proxy settings are available to RUN without being declared.
+        for name in PROXY_ARGS {
+            if let Some(value) = self.build_args.get(name) {
+                if self.state.env_get(name).is_none() && !self.state.args.contains_key(name) {
+                    env.push(format!("{name}={value}"));
+                }
+            }
+        }
         if !env.iter().any(|e| e.starts_with("PATH=")) {
             env.push(DEFAULT_PATH.to_owned());
         }
         env
     }
 
-    fn run(&mut self, raw: &str, run: &RunArgs) -> Result<()> {
-        if let Some(flag) = run.flags.first() {
-            bail!("RUN --{} is not supported yet", flag.name);
-        }
-
-        let spec = RunSpec {
-            args: self.run_script(run)?,
-            env: self.run_env(),
-            cwd: self.state.workdir.clone(),
-            user: match self.state.user.as_str() {
-                "" => None,
-                user => Some(resolve_user(&self.rootfs, user)?),
-            },
+    fn run_options(&self, run: &RunArgs) -> Result<RunOptions> {
+        let mut opts = RunOptions {
+            mounts: Vec::new(),
+            network_none: false,
+            insecure: false,
         };
+        for flag in &run.flags {
+            let value = flag
+                .value
+                .as_deref()
+                .with_context(|| format!("RUN --{} requires a value", flag.name));
+            match flag.name.as_str() {
+                "mount" => {
+                    let expand = |s: &str| self.expand(s);
+                    opts.mounts.push(parse_mount(value?, &expand)?);
+                }
+                "network" => match self.expand(value?)?.as_str() {
+                    "none" => opts.network_none = true,
+                    // The build network is the host's: there is no bridge to create.
+                    "default" | "host" => {}
+                    other => bail!("unknown --network value {other:?}"),
+                },
+                "security" => match self.expand(value?)?.as_str() {
+                    "sandbox" => {}
+                    "insecure" => {
+                        if !self.allow_insecure {
+                            bail!("RUN --security=insecure requires --allow security.insecure");
+                        }
+                        opts.insecure = true;
+                    }
+                    other => bail!("unknown --security value {other:?}"),
+                },
+                other => bail!("unknown RUN flag --{other}"),
+            }
+        }
+        Ok(opts)
+    }
 
-        // The key covers the filesystem so far and everything the command depends on.
+    fn mount_from_root(&self, mount: &MountOpts) -> Result<Option<PathBuf>> {
+        mount
+            .from
+            .as_deref()
+            .map(|r| self.resolve_from(r))
+            .transpose()
+    }
+
+    fn run(&mut self, raw: &str, run: &RunArgs) -> Result<()> {
+        let opts = self.run_options(run)?;
+        let (args, script) = self.run_script(run)?;
+        let env = self.run_env();
+
+        // The key covers the filesystem so far and everything the command depends on:
+        // command, environment, working directory, user, the content of bind mounts.
+        let mut material = String::new();
+        for mount in &opts.mounts {
+            let root = self.mount_from_root(mount)?;
+            material.push_str(&mounts::key_material(
+                mount,
+                &self.context_dir,
+                root.as_deref(),
+            )?);
+            material.push('\n');
+        }
+        material.push_str(&format!(
+            "net={}\0insecure={}\0script={}",
+            opts.network_none,
+            opts.insecure,
+            script.as_deref().unwrap_or("")
+        ));
         let key = sha256_hex(
             format!(
-                "{}\0RUN\0{}\0{}\0{}\0{}",
+                "{}\0RUN\0{}\0{}\0{}\0{}\0{material}",
                 self.chain,
-                spec.args.join("\x1f"),
-                spec.env.join("\x1f"),
-                spec.cwd,
+                args.join("\x1f"),
+                env.join("\x1f"),
+                self.state.workdir,
                 self.state.user
             )
             .as_bytes(),
         );
 
         let layer = match self.cache.as_ref().and_then(|cache| cache.get(&key)) {
-            Some(layer) => {
+            Some(Cached::Layer(layer)) => {
                 if self.verbose {
                     eprintln!("    cached");
                 }
                 layer
             }
-            None => {
-                self.step += 1;
-                let step_dir = self.work.join(format!("step-{}", self.step));
-                let layer = run_step(&self.rootfs, &step_dir, &spec, raw)?;
-                let _ = fs::remove_dir_all(&step_dir);
+            _ => {
+                self.materialize()?;
+                let layer = self.run_uncached(raw, &opts, args, script.as_deref(), env)?;
                 // The cache is best effort: a failed write is not a build failure.
                 if let Some(cache) = &self.cache {
                     let _ = cache.put(&key, &layer);
@@ -431,11 +596,71 @@ impl Ctx {
             }
         };
 
-        // Make the rootfs reflect the layer so the next step starts from it.
-        unpack_layer(OCI_LAYER_GZIP, &layer.tar_gz, &self.rootfs)?;
+        // The layer is unpacked later, when the filesystem is needed again.
         self.chain = key;
         self.push_layer(layer, raw);
         Ok(())
+    }
+
+    /// Run the command in a container over the (fully unpacked) rootfs.
+    fn run_uncached(
+        &mut self,
+        raw: &str,
+        opts: &RunOptions,
+        args: Vec<String>,
+        script: Option<&str>,
+        mut env: Vec<String>,
+    ) -> Result<NewLayer> {
+        self.step += 1;
+        let step_dir = self.work.join(format!("step-{}", self.step));
+        let tmp = step_dir.join("mnt");
+        fs::create_dir_all(&tmp)?;
+
+        let mut resolved = Resolved::default();
+        {
+            let mount_env = MountEnv {
+                context_dir: &self.context_dir,
+                cache_root: &self.mount_cache_dir,
+                tmp: &tmp,
+                secrets: &self.secrets,
+                ssh_sock: self.ssh_sock.as_deref(),
+            };
+            for mount in &opts.mounts {
+                let root = self.mount_from_root(mount)?;
+                mounts::resolve(mount, &mount_env, root.as_deref(), &mut resolved)?;
+            }
+        }
+
+        if let Some(body) = script {
+            let file = tmp.join("script");
+            fs::write(&file, body)?;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+            resolved.mounts.push(MountSpec {
+                source: file.to_string_lossy().into_owned(),
+                target: SCRIPT_TARGET.to_owned(),
+                kind: "bind".to_owned(),
+                options: vec!["rbind".to_owned(), "ro".to_owned()],
+            });
+        }
+        env.extend(resolved.env);
+
+        let user = match self.state.user.as_str() {
+            "" => None,
+            user => Some(resolve_user(&self.rootfs, user)?),
+        };
+        let spec = RunSpec {
+            args,
+            env,
+            cwd: self.state.workdir.clone(),
+            user,
+            mounts: resolved.mounts,
+            network_none: opts.network_none,
+            insecure: opts.insecure,
+        };
+
+        let layer = run_step(&self.rootfs, &step_dir, &spec, raw)?;
+        let _ = fs::remove_dir_all(&step_dir);
+        Ok(layer)
     }
 
     fn resolve_from(&self, reference: &str) -> Result<PathBuf> {
@@ -454,9 +679,15 @@ impl Ctx {
     }
 
     fn copy(&mut self, raw: &str, keyword: &str, args: &CopyArgs, is_add: bool) -> Result<()> {
+        // COPY reads the rootfs (existing directories, --chown names).
+        self.materialize()?;
+
         let mut from: Option<String> = None;
         let mut chown: Option<String> = None;
         let mut chmod: Option<String> = None;
+        let mut checksum: Option<String> = None;
+        let mut excludes: Vec<String> = Vec::new();
+        let mut parents = false;
         for flag in &args.flags {
             let value = flag
                 .value
@@ -467,31 +698,45 @@ impl Ctx {
                 "from" if !is_add => from = Some(value?.to_owned()),
                 "chown" => chown = Some(self.expand(value?)?),
                 "chmod" => chmod = Some(self.expand(value?)?),
+                "exclude" => excludes.push(self.expand(value?)?),
+                "parents" => parents = flag.value.as_deref().map_or(Ok(true), parse_flag_bool)?,
+                "checksum" if is_add => checksum = Some(self.expand(value?)?),
+                // Only meaningful for git sources, which are rejected below.
+                "keep-git-dir" if is_add => {}
                 "link" => {}
-                other => bail!("{keyword} --{other} is not supported yet"),
+                other => bail!("unknown {keyword} flag --{other}"),
             }
         }
 
         let owner = chown.map(|c| resolve_chown(&self.rootfs, &c)).transpose()?;
-        let mode = chmod
-            .map(|m| {
-                u32::from_str_radix(&m, 8)
-                    .with_context(|| format!("--chmod={m}: only octal modes are supported"))
-            })
-            .transpose()?;
+        let mode = chmod.map(|m| parse_chmod(&m)).transpose()?;
+        let exclude = (!excludes.is_empty()).then(|| Ignore::parse(&excludes.join("\n")));
 
         let mut bodies = args.heredocs.iter();
         let mut sources = Vec::new();
         for source in &args.sources {
             if source.starts_with("<<") {
                 let h = bodies.next().context("heredoc source without a body")?;
-                // Note: the body is not variable-expanded yet.
+                let content = if h.expand {
+                    expand_text(&h.content, self.escape, &|n: &str| self.state.lookup(n))?
+                } else {
+                    h.content.clone()
+                };
                 sources.push(Source::Inline {
                     name: h.delimiter.clone(),
-                    content: h.content.clone(),
+                    content,
                 });
+                continue;
+            }
+
+            let source = self.expand(source)?;
+            if is_add && is_git_source(&source) {
+                bail!("git repositories are not supported as ADD sources: {source}");
+            }
+            if is_add && (source.starts_with("http://") || source.starts_with("https://")) {
+                sources.push(Source::Url(source));
             } else {
-                sources.push(Source::Path(self.expand(source)?));
+                sources.push(Source::Path(source));
             }
         }
 
@@ -502,15 +747,20 @@ impl Ctx {
 
         let dest_raw = self.expand(&args.dest)?;
         let dest = join_posix(&self.state.workdir, &dest_raw);
+        let tmp_dir = self.work.join("copy");
         let job = CopyJob {
             src_root: &src_root,
             ignore: from_context.then_some(&self.ignore),
+            exclude: exclude.as_ref(),
             sources,
             dest: &dest,
             dest_slash: dest_raw.ends_with('/'),
             owner,
             mode,
             extract: is_add,
+            parents,
+            checksum,
+            tmp_dir: &tmp_dir,
             rootfs: &self.rootfs,
             created_by: raw,
         };
@@ -519,6 +769,7 @@ impl Ctx {
         unpack_layer(OCI_LAYER_GZIP, &layer.tar_gz, &self.rootfs)?;
         self.advance_chain("COPY", &content_key);
         self.push_layer(layer, raw);
+        self.applied = self.layers.len();
         Ok(())
     }
 }

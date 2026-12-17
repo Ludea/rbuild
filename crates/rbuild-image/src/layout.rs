@@ -7,7 +7,7 @@ use std::{
 use anyhow::Result;
 use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::pull::Layer;
 
@@ -30,12 +30,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
     to_hex(Sha256::digest(data).as_slice())
 }
 
-/// sha256 of a file, read in chunks.
-pub fn sha256_file(path: &Path) -> Result<String> {
+fn hash_file<D: Digest>(path: &Path) -> Result<String> {
     use std::io::Read as _;
 
     let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = D::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
@@ -45,6 +44,16 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(to_hex(hasher.finalize().as_slice()))
+}
+
+/// sha256 of a file, read in chunks.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    hash_file::<Sha256>(path)
+}
+
+/// sha512 of a file, read in chunks.
+pub fn sha512_file(path: &Path) -> Result<String> {
+    hash_file::<Sha512>(path)
 }
 
 /// A layer produced locally (e.g. by a RUN instruction).

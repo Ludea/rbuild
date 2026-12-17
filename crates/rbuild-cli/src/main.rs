@@ -2,16 +2,59 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use anyhow::{Context, Result};
-use clap::Parser;
-use rbuild_build::{build, BuildOptions};
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use rbuild_build::{build, parse_size, BuildOptions, Cache, SecretSource};
 
-/// Build an OCI image from a Dockerfile, without Docker.
-/// Requires root (overlayfs + libcontainer).
+/// Build OCI images from Dockerfiles, without Docker.
+/// Builds require root (overlayfs + libcontainer).
 #[derive(Parser)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    build: BuildArgs,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Inspect or clean the build cache
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Remove old cache entries
+    Prune {
+        /// Cache directory (default: ~/.cache/rbuild)
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Remove entries unused for this long (e.g. 7d, 12h, 30m)
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Then remove least recently used entries until the cache fits (e.g. 10G)
+        #[arg(long)]
+        max_size: Option<String>,
+        /// Remove everything, including the persistent cache mounts
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show the number of entries and the size of the cache
+    Size {
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Args)]
+struct BuildArgs {
     /// Build context directory
     #[arg(default_value = ".")]
     context: PathBuf,
@@ -29,10 +72,22 @@ struct Cli {
     /// Stage to build (last stage by default)
     #[arg(long)]
     target: Option<String>,
+    /// Target platform, os/arch[/variant] (default: the host's)
+    #[arg(long)]
+    platform: Option<String>,
+    /// Secret for RUN --mount=type=secret: id=NAME,src=FILE or id=NAME,env=VAR (repeatable)
+    #[arg(long, value_parser = parse_secret)]
+    secret: Vec<(String, SecretSource)>,
+    /// SSH agent for RUN --mount=type=ssh: `default` ($SSH_AUTH_SOCK) or a socket path
+    #[arg(long)]
+    ssh: Option<String>,
+    /// Entitlement: security.insecure or network.host (repeatable)
+    #[arg(long)]
+    allow: Vec<String>,
     /// Scratch directory, removed after the build
     #[arg(long, default_value = "/var/lib/rbuild")]
     work: PathBuf,
-    /// Directory of the RUN layer cache (default: ~/.cache/rbuild)
+    /// Directory of the layer cache (default: ~/.cache/rbuild)
     #[arg(long)]
     cache_dir: Option<PathBuf>,
     /// Disable the build cache
@@ -43,6 +98,33 @@ struct Cli {
     quiet: bool,
 }
 
+fn parse_key_value(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
+}
+
+fn parse_secret(s: &str) -> Result<(String, SecretSource), String> {
+    let (mut id, mut src, mut env) = (None, None, None);
+    for field in s.split(',') {
+        match field.split_once('=') {
+            Some(("id", v)) => id = Some(v.to_owned()),
+            Some(("src" | "source", v)) => src = Some(PathBuf::from(v)),
+            Some(("env", v)) => env = Some(v.to_owned()),
+            _ => return Err(format!("invalid --secret field {field:?}")),
+        }
+    }
+    let id = id.ok_or_else(|| "--secret requires id=NAME".to_owned())?;
+    let source = match (src, env) {
+        (Some(path), None) => SecretSource::File(path),
+        (None, Some(var)) => SecretSource::Env(var),
+        // Like BuildKit: without src or env, the value comes from $ID.
+        (None, None) => SecretSource::Env(id.clone()),
+        (Some(_), Some(_)) => return Err("--secret takes either src= or env=, not both".to_owned()),
+    };
+    Ok((id, source))
+}
+
 fn default_cache_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -51,10 +133,22 @@ fn default_cache_dir() -> PathBuf {
         .join("rbuild")
 }
 
-fn parse_key_value(s: &str) -> Result<(String, String), String> {
-    s.split_once('=')
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
+/// `30m`, `12h`, `7d`, `2w`, `45s`.
+fn parse_age(s: &str) -> Result<Duration> {
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (number, unit) = s.split_at(split);
+    let n: u64 = number
+        .parse()
+        .with_context(|| format!("invalid duration {s:?}"))?;
+    let seconds = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => bail!("invalid duration {s:?}: use s, m, h, d or w"),
+    };
+    Ok(Duration::from_secs(n * seconds))
 }
 
 /// `<Dockerfile>.dockerignore` next to the Dockerfile wins over `<context>/.dockerignore`.
@@ -66,29 +160,90 @@ fn read_dockerignore(dockerfile: &Path, context: &Path) -> Option<String> {
         .or_else(|| fs::read_to_string(context.join(".dockerignore")).ok())
 }
 
+fn resolve_ssh(value: Option<&str>) -> Result<Option<PathBuf>> {
+    match value {
+        None => Ok(None),
+        Some("default") => std::env::var_os("SSH_AUTH_SOCK")
+            .map(PathBuf::from)
+            .map(Some)
+            .context("--ssh default: SSH_AUTH_SOCK is not set"),
+        Some(other) => Ok(Some(PathBuf::from(
+            other.strip_prefix("default=").unwrap_or(other),
+        ))),
+    }
+}
+
+fn cache_command(action: CacheCommand) -> Result<()> {
+    match action {
+        CacheCommand::Prune {
+            cache_dir,
+            older_than,
+            max_size,
+            all,
+        } => {
+            let cache = Cache::open(&cache_dir.unwrap_or_else(default_cache_dir))?;
+            let report = cache.prune(
+                older_than.as_deref().map(parse_age).transpose()?,
+                max_size.as_deref().map(parse_size).transpose()?,
+                all,
+            )?;
+            println!(
+                "removed {} entries, freed {} bytes",
+                report.removed_entries, report.freed_bytes
+            );
+        }
+        CacheCommand::Size { cache_dir } => {
+            let cache = Cache::open(&cache_dir.unwrap_or_else(default_cache_dir))?;
+            let (entries, bytes) = cache.stats()?;
+            println!("{entries} entries, {bytes} bytes");
+        }
+    }
+    Ok(())
+}
+
+async fn build_command(args: BuildArgs) -> Result<()> {
+    let source = fs::read_to_string(&args.file)
+        .with_context(|| format!("cannot read {}", args.file.display()))?;
+    let dockerfile = rbuild_parser::parse(&source)
+        .with_context(|| format!("cannot parse {}", args.file.display()))?;
+
+    let mut allow_insecure = false;
+    for entitlement in &args.allow {
+        match entitlement.as_str() {
+            "security.insecure" => allow_insecure = true,
+            // The build already uses the host network.
+            "network.host" => {}
+            other => bail!("unknown entitlement {other:?}"),
+        }
+    }
+
+    let options = BuildOptions {
+        dockerignore: read_dockerignore(&args.file, &args.context),
+        context_dir: args.context,
+        build_args: args.build_args.into_iter().collect::<BTreeMap<_, _>>(),
+        target: args.target,
+        work_dir: args.work,
+        cache_dir: if args.no_cache {
+            None
+        } else {
+            Some(args.cache_dir.unwrap_or_else(default_cache_dir))
+        },
+        verbose: !args.quiet,
+        platform: args.platform,
+        secrets: args.secret.into_iter().collect(),
+        ssh_sock: resolve_ssh(args.ssh.as_deref())?,
+        allow_insecure,
+    };
+    let digest = build(&dockerfile, &options, &args.out, &args.tag).await?;
+    println!("wrote {} ({digest})", args.out.display());
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-
-    let source = fs::read_to_string(&cli.file)
-        .with_context(|| format!("cannot read {}", cli.file.display()))?;
-    let dockerfile = rbuild_parser::parse(&source)
-        .with_context(|| format!("cannot parse {}", cli.file.display()))?;
-
-    let options = BuildOptions {
-        dockerignore: read_dockerignore(&cli.file, &cli.context),
-        context_dir: cli.context,
-        build_args: cli.build_args.into_iter().collect::<BTreeMap<_, _>>(),
-        target: cli.target,
-        work_dir: cli.work,
-        cache_dir: if cli.no_cache {
-            None
-        } else {
-            Some(cli.cache_dir.unwrap_or_else(default_cache_dir))
-        },
-        verbose: !cli.quiet,
-    };
-    let digest = build(&dockerfile, &options, &cli.out, &cli.tag).await?;
-    println!("wrote {} ({digest})", cli.out.display());
-    Ok(())
+    match cli.command {
+        Some(Command::Cache { action }) => cache_command(action),
+        None => build_command(cli.build).await,
+    }
 }

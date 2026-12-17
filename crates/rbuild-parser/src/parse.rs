@@ -241,7 +241,7 @@ fn take_flags(rest: &str) -> (Vec<Flag>, &str) {
     let mut flags = Vec::new();
     let mut rest = rest.trim_start();
     while let Some(after) = rest.strip_prefix("--") {
-        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        let end = flag_end(after);
         let token = &after[..end];
         if !token
             .chars()
@@ -261,6 +261,24 @@ fn take_flags(rest: &str) -> (Vec<Flag>, &str) {
         rest = after[end..].trim_start();
     }
     (flags, rest)
+}
+
+/// End of a flag token: the first whitespace outside quotes.
+fn flag_end(s: &str) -> usize {
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c.is_whitespace() => return i,
+            None => {}
+        }
+    }
+    s.len()
 }
 
 fn parse_command(rest: &str) -> Command {
@@ -651,6 +669,21 @@ mod tests {
                     r.command,
                     Command::Exec(vec!["sh".into(), "-c".into(), "make".into()])
                 );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn flag_values_may_be_quoted() {
+        match one(r#"RUN --mount=type=bind,source="a b",target=/x echo hi"#) {
+            InstructionKind::Run(r) => {
+                assert_eq!(r.flags.len(), 1);
+                assert_eq!(
+                    r.flags[0].value.as_deref(),
+                    Some(r#"type=bind,source="a b",target=/x"#)
+                );
+                assert_eq!(r.command, Command::Shell("echo hi".into()));
             }
             other => panic!("{other:?}"),
         }

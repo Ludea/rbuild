@@ -25,6 +25,14 @@ pub fn expand_word(raw: &str, escape: char, lookup: Lookup) -> Result<String, Ex
     Ok(words.pop().unwrap_or_default())
 }
 
+/// Variable expansion only: quotes stay literal and the escape character only
+/// escapes `$` and itself. Used for heredoc bodies.
+pub fn expand_text(raw: &str, escape: char, lookup: Lookup) -> Result<String, ExpandError> {
+    let mut scanner = Scanner::new(raw, escape, lookup);
+    scanner.text = true;
+    Ok(scanner.scan(false)?.pop().unwrap_or_default())
+}
+
 /// Process `raw` and split it into words on unquoted whitespace.
 pub fn expand_words(raw: &str, escape: char, lookup: Lookup) -> Result<Vec<String>, ExpandError> {
     Scanner::new(raw, escape, lookup).scan(true)
@@ -39,6 +47,8 @@ struct Scanner<'a> {
     pos: usize,
     escape: char,
     lookup: Lookup<'a>,
+    /// Text mode: quotes are literal, `\` only escapes `$` and itself.
+    text: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -48,6 +58,7 @@ impl<'a> Scanner<'a> {
             pos: 0,
             escape,
             lookup,
+            text: false,
         }
     }
 
@@ -71,7 +82,7 @@ impl<'a> Scanner<'a> {
 
         while let Some(c) = self.next() {
             match c {
-                '\'' => {
+                '\'' if !self.text => {
                     has_word = true;
                     loop {
                         match self.next() {
@@ -81,13 +92,23 @@ impl<'a> Scanner<'a> {
                         }
                     }
                 }
-                '"' => {
+                '"' if !self.text => {
                     has_word = true;
                     self.scan_double(&mut cur)?;
                 }
                 c if c == self.escape => {
                     has_word = true;
-                    cur.push(self.next().unwrap_or(c));
+                    if self.text {
+                        match self.peek() {
+                            Some(n) if n == '$' || n == self.escape => {
+                                cur.push(n);
+                                self.pos += 1;
+                            }
+                            _ => cur.push(c),
+                        }
+                    } else {
+                        cur.push(self.next().unwrap_or(c));
+                    }
                 }
                 '$' => {
                     let value = self.dollar()?;
@@ -335,6 +356,15 @@ mod tests {
         assert_eq!(many("\"\" x").unwrap(), vec!["", "x"]);
         assert_eq!(many("$UNSET x").unwrap(), vec!["x"]);
         assert!(many("   ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn text_mode_keeps_quotes() {
+        let t = |raw: &str| expand_text(raw, '\\', &lookup).unwrap();
+        assert_eq!(t("echo '$NAME' \"$NAME\""), "echo 'world' \"world\"");
+        assert_eq!(t(r"cost \$5 and \\ and \x"), r"cost $5 and \ and \x");
+        assert_eq!(t("${UNSET:-d}"), "d");
+        assert_eq!(t("line1\nline2 $NAME\n"), "line1\nline2 world\n");
     }
 
     #[test]

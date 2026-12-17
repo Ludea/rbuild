@@ -1,23 +1,30 @@
 //! Build engine: executes the stages of a Dockerfile and writes the target
 //! stage as an OCI image layout.
 //!
-//! Supported: FROM (registry image, `scratch` or an earlier stage), RUN (one
-//! layer each), COPY/ADD (build context with .dockerignore, `--from`,
-//! `--chown`, `--chmod`, heredocs, local archive extraction for ADD), ENV, ARG,
-//! WORKDIR, USER, CMD, ENTRYPOINT, EXPOSE, VOLUME, LABEL, STOPSIGNAL, SHELL,
-//! HEALTHCHECK, MAINTAINER, ONBUILD (triggers of the base image are executed).
-//! Only the stages the target depends on are built.
+//! - FROM: registry images (for any `--platform`), `scratch` and earlier stages;
+//!   predefined `BUILDPLATFORM`/`TARGETARCH`... args.
+//! - RUN: one layer each, with `--mount` (bind, cache, tmpfs, secret, ssh),
+//!   `--network` and `--security`, heredoc scripts (shebangs included).
+//! - COPY/ADD: build context with .dockerignore, globs, `--from`, `--chown`,
+//!   `--chmod` (octal or symbolic), `--exclude`, `--parents`, heredocs, local
+//!   archive extraction, HTTP(S) sources with `--checksum`.
+//! - ENV, ARG, WORKDIR, USER, CMD, ENTRYPOINT, EXPOSE, VOLUME, LABEL, STOPSIGNAL,
+//!   SHELL, HEALTHCHECK, MAINTAINER, ONBUILD (inherited triggers are executed).
 //!
-//! RUN layers are cached (see `BuildOptions::cache_dir`): the key chains the
-//! filesystem so far with the command, its environment, working directory and user;
-//! COPY contributes a content key that ignores mtimes.
+//! Only the stages the target depends on are built. RUN and WORKDIR results are
+//! cached (see [`BuildOptions::cache_dir`]): the key chains the filesystem so far
+//! with the command, its environment, working directory, user and mounted content;
+//! COPY contributes a content key that ignores mtimes. Layers are unpacked only
+//! when something needs the filesystem, so a fully cached build unpacks nothing.
 //!
-//! Not yet: remote ADD sources, RUN --mount/--network, cache pruning.
+//! Not supported: git repositories as ADD sources. The RUN network is the host's
+//! (or an empty namespace with `--network=none`): no bridge is created.
 
 mod cache;
 mod copy;
 mod glob;
 mod ignore;
+mod mounts;
 mod stage;
 mod state;
 mod util;
@@ -31,16 +38,20 @@ use std::{
 use anyhow::{Context, Result};
 use rbuild_image::{
     layout::LayoutWriter,
-    pull::{pull, Layer, PulledImage},
+    pull::{pull, Layer, Platform, PulledImage},
     unpack::unpack_layer,
 };
 use rbuild_parser::{expand::expand_word, parse, Dockerfile, Instruction, Stage, Stages};
 use serde_json::{json, Value};
 
+pub use crate::{
+    cache::{Cache, PruneReport},
+    mounts::SecretSource,
+    util::parse_size,
+};
 use crate::{
-    cache::Cache,
     ignore::Ignore,
-    stage::{classify_from, copy_from, Ctx, FromRef},
+    stage::{classify_from, source_refs, Ctx, FromRef},
     state::State,
     util::now_rfc3339,
 };
@@ -56,10 +67,19 @@ pub struct BuildOptions {
     pub target: Option<String>,
     /// Scratch directory, removed at the end of the build. Requires root for RUN.
     pub work_dir: PathBuf,
-    /// Directory of the RUN layer cache; `None` disables caching.
+    /// Directory of the layer cache and of `RUN --mount=type=cache` directories;
+    /// `None` disables caching (cache mounts then live in the scratch directory).
     pub cache_dir: Option<PathBuf>,
     /// Print each instruction (and cache hits) on stderr.
     pub verbose: bool,
+    /// Target platform (`os/arch[/variant]`); the host's when `None`.
+    pub platform: Option<String>,
+    /// Secrets available to `RUN --mount=type=secret`.
+    pub secrets: BTreeMap<String, SecretSource>,
+    /// SSH agent socket forwarded to `RUN --mount=type=ssh`.
+    pub ssh_sock: Option<PathBuf>,
+    /// Allow `RUN --security=insecure`.
+    pub allow_insecure: bool,
 }
 
 /// Build the target stage and write the image to `out` (OCI layout).
@@ -77,8 +97,20 @@ pub async fn build(df: &Dockerfile, opts: &BuildOptions, out: &Path, tag: &str) 
         None => stages.stages.len() - 1,
     };
 
-    // ARG declared before the first FROM: visible to FROM lines only.
-    let mut global: BTreeMap<String, String> = BTreeMap::new();
+    let build_platform = Platform::host();
+    let target_platform = match &opts.platform {
+        Some(p) => Platform::parse(p)?,
+        None => build_platform.clone(),
+    };
+
+    // ARG visible to FROM lines: the predefined platform args, then the ARG
+    // declared before the first FROM.
+    let mut global = predefined_args(&build_platform, &target_platform);
+    for (name, value) in &opts.build_args {
+        if global.contains_key(name) {
+            global.insert(name.clone(), value.clone());
+        }
+    }
     for decl in &stages.global_args {
         let default = match &decl.default {
             Some(raw) => Some(expand_word(raw, escape, &|n: &str| global.get(n).cloned())?),
@@ -98,17 +130,37 @@ pub async fn build(df: &Dockerfile, opts: &BuildOptions, out: &Path, tag: &str) 
         opts,
         escape,
         global,
+        target_platform,
         ignore: Ignore::parse(opts.dockerignore.as_deref().unwrap_or("")),
         cache: opts.cache_dir.as_deref().map(Cache::open).transpose()?,
+        mount_cache_dir: match &opts.cache_dir {
+            Some(dir) => dir.join("mounts"),
+            None => work.join("cache-mounts"),
+        },
         work: work.clone(),
         names: stages.stages.iter().map(|s| s.name.clone()).collect(),
         done: BTreeMap::new(),
         ext_roots: BTreeMap::new(),
+        copy_sources: BTreeSet::new(),
     };
     let result = builder.run(target, out, tag).await;
 
     let _ = fs::remove_dir_all(&work);
     result
+}
+
+fn predefined_args(build: &Platform, target: &Platform) -> BTreeMap<String, String> {
+    let mut args = BTreeMap::new();
+    for (prefix, platform) in [("BUILD", build), ("TARGET", target)] {
+        args.insert(format!("{prefix}PLATFORM"), platform.to_string());
+        args.insert(format!("{prefix}OS"), platform.os.clone());
+        args.insert(format!("{prefix}ARCH"), platform.arch.clone());
+        args.insert(
+            format!("{prefix}VARIANT"),
+            platform.variant.clone().unwrap_or_default(),
+        );
+    }
+    args
 }
 
 /// A finished stage: its layers, final config and root filesystem.
@@ -123,17 +175,22 @@ struct Build<'a> {
     opts: &'a BuildOptions,
     escape: char,
     global: BTreeMap<String, String>,
+    target_platform: Platform,
     ignore: Ignore,
     cache: Option<Cache>,
+    mount_cache_dir: PathBuf,
     work: PathBuf,
     names: Vec<Option<String>>,
     done: BTreeMap<usize, StageDone>,
     ext_roots: BTreeMap<String, PathBuf>,
+    /// Stages whose filesystem another stage reads (COPY --from, --mount=from).
+    copy_sources: BTreeSet<usize>,
 }
 
 impl Build<'_> {
     async fn run(&mut self, target: usize, out: &Path, tag: &str) -> Result<String> {
-        let needed = self.needed_stages(target)?;
+        let (needed, copy_sources) = self.needed_stages(target)?;
+        self.copy_sources = copy_sources;
         for idx in 0..=target {
             if needed.contains(&idx) {
                 self.build_stage(idx).await?;
@@ -156,6 +213,18 @@ impl Build<'_> {
         })?)
     }
 
+    /// Platform the base image of a stage is pulled for.
+    fn stage_platform(&self, stage: &Stage) -> Result<Platform> {
+        match &stage.from.platform {
+            Some(raw) => {
+                let expanded =
+                    expand_word(raw, self.escape, &|n: &str| self.global.get(n).cloned())?;
+                Platform::parse(&expanded)
+            }
+            None => Ok(self.target_platform.clone()),
+        }
+    }
+
     /// Index of the earlier stage named `reference`, if any.
     fn find_stage(&self, reference: &str, current: usize) -> Option<usize> {
         let lower = reference.to_ascii_lowercase();
@@ -165,9 +234,11 @@ impl Build<'_> {
             .filter(|i| *i < current)
     }
 
-    /// The target stage and, transitively, the stages it builds on or copies from.
-    fn needed_stages(&self, target: usize) -> Result<BTreeSet<usize>> {
+    /// The target stage and, transitively, the stages it builds on or reads from;
+    /// plus the stages whose filesystem is read by another stage.
+    fn needed_stages(&self, target: usize) -> Result<(BTreeSet<usize>, BTreeSet<usize>)> {
         let mut needed = BTreeSet::new();
+        let mut read_from = BTreeSet::new();
         let mut stack = vec![target];
         while let Some(idx) = stack.pop() {
             if !needed.insert(idx) {
@@ -178,24 +249,25 @@ impl Build<'_> {
                 stack.push(dep);
             }
             for inst in &stage.instructions {
-                if let Some(from) = copy_from(inst) {
-                    if let FromRef::Stage(dep) = classify_from(from, &self.names, idx)? {
+                for reference in source_refs(inst) {
+                    if let FromRef::Stage(dep) = classify_from(&reference, &self.names, idx)? {
                         stack.push(dep);
+                        read_from.insert(dep);
                     }
                 }
             }
         }
-        Ok(needed)
+        Ok((needed, read_from))
     }
 
-    /// Pull an image used by `COPY --from=<image>` and unpack it.
+    /// Pull an image used by `--from=<image>` and unpack it.
     async fn fetch_external(&mut self, image: &str) -> Result<()> {
         if self.ext_roots.contains_key(image) {
             return Ok(());
         }
-        let pulled = pull(image)
+        let pulled = pull(image, &self.target_platform)
             .await
-            .with_context(|| format!("cannot pull {image} for COPY --from"))?;
+            .with_context(|| format!("cannot pull {image} for --from"))?;
         let rootfs = self
             .work
             .join(format!("ext-{}", self.ext_roots.len()))
@@ -220,15 +292,18 @@ impl Build<'_> {
                     config: d.config.clone(),
                 }
             }
-            None if image == "scratch" => scratch(),
-            None => pull(&image)
-                .await
-                .with_context(|| format!("line {}: FROM {image}", stage.line))?,
+            None if image == "scratch" => scratch(&self.stage_platform(&stage)?),
+            None => {
+                let platform = self.stage_platform(&stage)?;
+                pull(&image, &platform)
+                    .await
+                    .with_context(|| format!("line {}: FROM {image}", stage.line))?
+            }
         };
 
         for inst in &stage.instructions {
-            if let Some(from) = copy_from(inst) {
-                if let FromRef::External(img) = classify_from(from, &self.names, idx)? {
+            for reference in source_refs(inst) {
+                if let FromRef::External(img) = classify_from(&reference, &self.names, idx)? {
                     self.fetch_external(&img).await?;
                 }
             }
@@ -237,9 +312,6 @@ impl Build<'_> {
         let stage_work = self.work.join(format!("stage-{idx}"));
         let rootfs = stage_work.join("rootfs");
         fs::create_dir_all(&rootfs)?;
-        for layer in &base.layers {
-            unpack_layer(&layer.media_type, &layer.data, &rootfs)?;
-        }
 
         let state = State::from_config(base.config);
         let chain = state.base_chain();
@@ -265,6 +337,11 @@ impl Build<'_> {
             chain,
             cache: self.cache.clone(),
             verbose: self.opts.verbose,
+            applied: 0,
+            secrets: self.opts.secrets.clone(),
+            ssh_sock: self.opts.ssh_sock.clone(),
+            allow_insecure: self.opts.allow_insecure,
+            mount_cache_dir: self.mount_cache_dir.clone(),
         };
 
         // Triggers inherited from the base image run before the stage's own instructions.
@@ -280,6 +357,7 @@ impl Build<'_> {
             ctx.exec(&inst)
                 .with_context(|| format!("line {}: {}", inst.line, inst.raw))?;
         }
+        ctx.finish(self.copy_sources.contains(&idx))?;
 
         self.done.insert(
             idx,
@@ -294,17 +372,12 @@ impl Build<'_> {
 }
 
 /// Empty base image for `FROM scratch`.
-fn scratch() -> PulledImage {
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        other => other,
-    };
+fn scratch(platform: &Platform) -> PulledImage {
     PulledImage {
         layers: Vec::new(),
         config: json!({
-            "architecture": arch,
-            "os": "linux",
+            "architecture": platform.arch,
+            "os": platform.os,
             "config": {},
             "rootfs": { "type": "layers", "diff_ids": [] },
             "history": [],

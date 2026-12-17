@@ -1,8 +1,9 @@
 //! COPY / ADD: turn sources into a layer tar.
 //!
-//! Files get the owner given by `--chown` (root by default) and the mode given
-//! by `--chmod` (the source mode by default). Symlinks are copied as symlinks.
-//! ADD additionally extracts local tar / tar.gz archives into the destination.
+//! Sources can be files, directories, globs, heredocs and (for ADD) HTTP(S)
+//! URLs. Files get the owner given by `--chown` (root by default) and the mode
+//! given by `--chmod` (octal or symbolic; the source mode by default). Symlinks
+//! are copied as symlinks. ADD extracts local tar / tar.gz archives.
 
 use std::{
     collections::BTreeSet,
@@ -14,7 +15,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
-use rbuild_image::layout::{compress_layer, sha256_file, sha256_hex, NewLayer};
+use rbuild_image::layout::{compress_layer, sha256_file, sha256_hex, sha512_file, NewLayer};
 use walkdir::WalkDir;
 
 use crate::{
@@ -22,9 +23,147 @@ use crate::{
     ignore::Ignore,
 };
 
+/// `--chmod` value: octal (`755`) or symbolic (`u+x,go-w`, `a=r`, `g=u`, `+X`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeSpec {
+    Octal(u32),
+    Symbolic(Vec<Clause>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clause {
+    user: bool,
+    group: bool,
+    other: bool,
+    op: char,
+    bits: u32,
+    cond_x: bool,
+    setid: bool,
+    sticky: bool,
+    copy: Option<char>,
+}
+
+pub fn parse_chmod(spec: &str) -> Result<ModeSpec> {
+    if !spec.is_empty() && spec.chars().all(|c| ('0'..='7').contains(&c)) {
+        return Ok(ModeSpec::Octal(u32::from_str_radix(spec, 8)?));
+    }
+
+    let invalid = || format!("invalid --chmod value {spec:?}");
+    let mut clauses = Vec::new();
+    for part in spec.split(',') {
+        let split = part.find(['+', '-', '=']).with_context(invalid)?;
+        let (who, ops) = part.split_at(split);
+        let (mut user, mut group, mut other) = (false, false, false);
+        for c in who.chars() {
+            match c {
+                'u' => user = true,
+                'g' => group = true,
+                'o' => other = true,
+                'a' => (user, group, other) = (true, true, true),
+                _ => bail!(invalid()),
+            }
+        }
+        if who.is_empty() {
+            (user, group, other) = (true, true, true);
+        }
+
+        let mut chars = ops.chars().peekable();
+        while let Some(op) = chars.next() {
+            let mut clause = Clause {
+                user,
+                group,
+                other,
+                op,
+                bits: 0,
+                cond_x: false,
+                setid: false,
+                sticky: false,
+                copy: None,
+            };
+            while let Some(&c) = chars.peek() {
+                match c {
+                    '+' | '-' | '=' => break,
+                    'r' => clause.bits |= 4,
+                    'w' => clause.bits |= 2,
+                    'x' => clause.bits |= 1,
+                    'X' => clause.cond_x = true,
+                    's' => clause.setid = true,
+                    't' => clause.sticky = true,
+                    'u' | 'g' | 'o' => clause.copy = Some(c),
+                    _ => bail!(invalid()),
+                }
+                chars.next();
+            }
+            clauses.push(clause);
+        }
+    }
+    Ok(ModeSpec::Symbolic(clauses))
+}
+
+impl ModeSpec {
+    pub fn apply(&self, current: u32, is_dir: bool) -> u32 {
+        match self {
+            ModeSpec::Octal(mode) => *mode,
+            ModeSpec::Symbolic(clauses) => clauses
+                .iter()
+                .fold(current & 0o7777, |mode, clause| clause.apply(mode, is_dir)),
+        }
+    }
+}
+
+impl Clause {
+    fn apply(&self, mode: u32, is_dir: bool) -> u32 {
+        let mut bits = self.bits;
+        if let Some(from) = self.copy {
+            let shift = match from {
+                'u' => 6,
+                'g' => 3,
+                _ => 0,
+            };
+            bits |= (mode >> shift) & 7;
+        }
+        if self.cond_x && (is_dir || mode & 0o111 != 0) {
+            bits |= 1;
+        }
+
+        let mut out = mode;
+        for (on, shift) in [(self.user, 6u32), (self.group, 3), (self.other, 0)] {
+            if !on {
+                continue;
+            }
+            let mask = bits << shift;
+            out = match self.op {
+                '+' => out | mask,
+                '-' => out & !mask,
+                _ => (out & !(7 << shift)) | mask,
+            };
+        }
+
+        let mut special = 0;
+        if self.setid {
+            if self.user {
+                special |= 0o4000;
+            }
+            if self.group {
+                special |= 0o2000;
+            }
+        }
+        if self.sticky {
+            special |= 0o1000;
+        }
+        match self.op {
+            '-' => out &= !special,
+            _ => out |= special,
+        }
+        out
+    }
+}
+
 pub enum Source {
     /// A path (or glob) relative to `src_root`.
     Path(String),
+    /// An HTTP(S) URL (ADD only).
+    Url(String),
     /// A heredoc body (`COPY <<EOF /dst`), named after its delimiter.
     Inline { name: String, content: String },
 }
@@ -34,15 +173,23 @@ pub struct CopyJob<'a> {
     pub src_root: &'a Path,
     /// `.dockerignore` rules (build context only).
     pub ignore: Option<&'a Ignore>,
+    /// `--exclude` patterns, relative to each copied directory.
+    pub exclude: Option<&'a Ignore>,
     pub sources: Vec<Source>,
     /// Absolute destination in the image, without trailing slash (`/` for the root).
     pub dest: &'a str,
     /// The destination was written with a trailing slash.
     pub dest_slash: bool,
     pub owner: Option<(u32, u32)>,
-    pub mode: Option<u32>,
+    pub mode: Option<ModeSpec>,
     /// ADD semantics: extract local archives.
     pub extract: bool,
+    /// `--parents`: keep the directory structure of the sources.
+    pub parents: bool,
+    /// `--checksum=algo:hex` for URL sources (sha256, sha512).
+    pub checksum: Option<String>,
+    /// Scratch directory for downloads.
+    pub tmp_dir: &'a Path,
     /// Current rootfs of the stage, to know which directories already exist.
     pub rootfs: &'a Path,
     pub created_by: &'a str,
@@ -50,6 +197,7 @@ pub struct CopyJob<'a> {
 
 enum Item {
     Path(PathBuf, fs::Metadata),
+    Remote { file: PathBuf, name: String },
     Inline { name: String, content: String },
 }
 
@@ -58,15 +206,15 @@ fn rel_str(path: &Path) -> String {
 }
 
 fn join_rel(base: &str, name: &str) -> String {
-    if base.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{base}/{name}")
+    match (base.is_empty(), name.is_empty()) {
+        (true, _) => name.to_owned(),
+        (_, true) => base.to_owned(),
+        _ => format!("{base}/{name}"),
     }
 }
 
 /// Normalize a source path: relative to the root, never escaping it.
-fn clean_rel(path: &str) -> Result<PathBuf> {
+pub(crate) fn clean_rel(path: &str) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for component in Path::new(path).components() {
         match component {
@@ -92,6 +240,42 @@ fn mode_of(meta: &fs::Metadata) -> u32 {
 
 fn mtime_of(meta: &fs::Metadata) -> u64 {
     meta.mtime().max(0) as u64
+}
+
+/// File name a URL points to (`https://h/a/b.tgz?x=1` gives `b.tgz`).
+fn url_file_name(url: &str) -> Option<String> {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let after_scheme = without_query
+        .split_once("://")
+        .map_or(without_query, |(_, rest)| rest);
+    let path = after_scheme.split_once('/').map_or("", |(_, path)| path);
+    path.rsplit('/').find(|s| !s.is_empty()).map(String::from)
+}
+
+fn download(url: &str, dest: &Path) -> Result<()> {
+    let mut response = ureq::get(url)
+        .call()
+        .with_context(|| format!("cannot download {url}"))?;
+    let mut reader = response.body_mut().as_reader();
+    let mut file = fs::File::create(dest)?;
+    io::copy(&mut reader, &mut file)
+        .with_context(|| format!("download of {url} was interrupted"))?;
+    Ok(())
+}
+
+fn verify_checksum(file: &Path, spec: &str) -> Result<()> {
+    let (algo, expected) = spec
+        .split_once(':')
+        .with_context(|| format!("invalid checksum {spec:?}, expected algo:hex"))?;
+    let actual = match algo {
+        "sha256" => sha256_file(file)?,
+        "sha512" => sha512_file(file)?,
+        other => bail!("unsupported checksum algorithm {other:?} (use sha256 or sha512)"),
+    };
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!("checksum mismatch: expected {spec}, got {algo}:{actual}");
+    }
+    Ok(())
 }
 
 /// Expand a pattern like `src/*/main.?s` into existing relative paths.
@@ -160,7 +344,7 @@ fn archive_path(path: &Path) -> Option<String> {
 struct Emitter<'a> {
     rootfs: &'a Path,
     owner: (u32, u32),
-    mode: Option<u32>,
+    mode: Option<ModeSpec>,
     tar: tar::Builder<Vec<u8>>,
     /// Directories already in the layer.
     dirs: BTreeSet<String>,
@@ -189,8 +373,11 @@ impl Emitter<'_> {
         self.key.extend_from_slice(line.as_bytes());
     }
 
-    fn mode_for(&self, source_mode: u32) -> u32 {
-        self.mode.unwrap_or(source_mode)
+    fn mode_for(&self, source_mode: u32, is_dir: bool) -> u32 {
+        match &self.mode {
+            Some(spec) => spec.apply(source_mode, is_dir),
+            None => source_mode,
+        }
     }
 
     fn exists(&self, rel: &str) -> bool {
@@ -221,12 +408,23 @@ impl Emitter<'_> {
     }
 
     fn emit_file(&mut self, rel: &str, src: &Path, meta: &fs::Metadata) -> Result<()> {
-        let mode = self.mode_for(mode_of(meta));
+        let mode = self.mode_for(mode_of(meta), false);
         let digest = sha256_file(src)?;
         self.note("file", rel, mode, &digest);
         let mut h = self.header(tar::EntryType::Regular, mode, mtime_of(meta), meta.len());
         let file = fs::File::open(src).with_context(|| format!("cannot read {}", src.display()))?;
         self.tar.append_data(&mut h, rel, file)?;
+        Ok(())
+    }
+
+    /// A downloaded file: mode 0600 unless `--chmod` says otherwise.
+    fn emit_downloaded(&mut self, rel: &str, file: &Path) -> Result<()> {
+        let size = fs::metadata(file)?.len();
+        let mode = self.mode_for(0o600, false);
+        let digest = sha256_file(file)?;
+        self.note("file", rel, mode, &digest);
+        let mut h = self.header(tar::EntryType::Regular, mode, 0, size);
+        self.tar.append_data(&mut h, rel, fs::File::open(file)?)?;
         Ok(())
     }
 
@@ -239,7 +437,7 @@ impl Emitter<'_> {
     }
 
     fn emit_inline(&mut self, rel: &str, content: &str) -> Result<()> {
-        let mode = self.mode_for(0o644);
+        let mode = self.mode_for(0o644, false);
         self.note("inline", rel, mode, &sha256_hex(content.as_bytes()));
         let mut h = self.header(tar::EntryType::Regular, mode, 0, content.len() as u64);
         self.tar.append_data(&mut h, rel, content.as_bytes())?;
@@ -249,8 +447,8 @@ impl Emitter<'_> {
     /// Re-emit the entries of a local archive under `dest`.
     fn emit_archive(&mut self, archive: &Path, dest: &str, owner_given: bool) -> Result<()> {
         let digest = sha256_file(archive)?;
-        let mode = self.mode.unwrap_or(0);
-        self.note("archive", dest, mode, &digest);
+        self.note("archive", dest, 0, &format!("{digest}{:?}", self.mode));
+
         let mut head = [0u8; 2];
         let n = fs::File::open(archive)?.read(&mut head)?;
         let file = fs::File::open(archive)?;
@@ -270,16 +468,18 @@ impl Emitter<'_> {
             let target = join_rel(dest, &inner);
             self.ensure_parents(&target)?;
 
+            let kind = entry.header().entry_type();
             let mut h = entry.header().clone();
             if owner_given {
                 h.set_uid(u64::from(self.owner.0));
                 h.set_gid(u64::from(self.owner.1));
             }
-            if let Some(mode) = self.mode {
-                h.set_mode(mode);
+            if let Some(spec) = &self.mode {
+                let current = h.mode().unwrap_or(0o644);
+                h.set_mode(spec.apply(current, kind == tar::EntryType::Directory));
             }
 
-            match entry.header().entry_type() {
+            match kind {
                 tar::EntryType::Directory => {
                     if !self.dirs.contains(&target) {
                         self.tar.append_data(&mut h, &target, io::empty())?;
@@ -334,10 +534,19 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
                     content: content.clone(),
                 });
             }
-            Source::Path(path) => {
-                if path.starts_with("http://") || path.starts_with("https://") {
-                    bail!("remote sources ({path}) are not supported yet");
+            Source::Url(url) => {
+                let name = url_file_name(url)
+                    .with_context(|| format!("cannot infer a file name from {url}"))?;
+                fs::create_dir_all(job.tmp_dir)?;
+                let file = job.tmp_dir.join(format!("remote-{}", items.len()));
+                download(url, &file)?;
+                if let Some(spec) = &job.checksum {
+                    verify_checksum(&file, spec)
+                        .with_context(|| format!("while fetching {url}"))?;
                 }
+                items.push(Item::Remote { file, name });
+            }
+            Source::Path(path) => {
                 let pattern = clean_rel(path)?;
                 let matches = if pattern
                     .components()
@@ -369,6 +578,7 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
 
     let dest = job.dest.trim_matches('/');
     let dest_is_dir = job.dest_slash
+        || job.parents
         || items.len() > 1
         || has_glob
         || items
@@ -379,7 +589,7 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
     let mut em = Emitter {
         rootfs: job.rootfs,
         owner: job.owner.unwrap_or((0, 0)),
-        mode: job.mode,
+        mode: job.mode.clone(),
         tar: tar::Builder::new(Vec::new()),
         dirs: BTreeSet::new(),
         key: Vec::new(),
@@ -397,13 +607,27 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
                 em.ensure_parents(&target)?;
                 em.emit_inline(&target, content)?;
             }
+            Item::Remote { file, name } => {
+                let target = if dest_is_dir {
+                    join_rel(dest, name)
+                } else {
+                    dest.to_owned()
+                };
+                em.ensure_parents(&target)?;
+                em.emit_downloaded(&target, file)?;
+            }
             Item::Path(rel_src, meta) => {
                 let full = job.src_root.join(rel_src);
+                let base = if job.parents {
+                    join_rel(dest, &rel_str(rel_src))
+                } else {
+                    dest.to_owned()
+                };
 
                 if meta.is_dir() {
-                    em.ensure_parents(dest)?;
-                    let mode = em.mode_for(mode_of(meta));
-                    em.emit_dir(dest, mode, mtime_of(meta))?;
+                    em.ensure_parents(&base)?;
+                    let mode = em.mode_for(mode_of(meta), true);
+                    em.emit_dir(&base, mode, mtime_of(meta))?;
 
                     let mut walk = WalkDir::new(&full)
                         .min_depth(1)
@@ -412,19 +636,24 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
                     while let Some(entry) = walk.next() {
                         let entry = entry?;
                         let inner = entry.path().strip_prefix(&full)?.to_owned();
-                        if is_excluded(job, &rel_src.join(&inner)) {
-                            if entry.file_type().is_dir() && !has_negation {
+                        let skipped = is_excluded(job, &rel_src.join(&inner))
+                            || job
+                                .exclude
+                                .is_some_and(|ig| ig.is_ignored(&rel_str(&inner)));
+                        if skipped {
+                            if entry.file_type().is_dir() && !has_negation && job.exclude.is_none()
+                            {
                                 walk.skip_current_dir();
                             }
                             continue;
                         }
 
-                        let target = join_rel(dest, &rel_str(&inner));
+                        let target = join_rel(&base, &rel_str(&inner));
                         let entry_meta = entry.metadata()?;
                         em.ensure_parents(&target)?;
                         let file_type = entry.file_type();
                         if file_type.is_dir() {
-                            let mode = em.mode_for(mode_of(&entry_meta));
+                            let mode = em.mode_for(mode_of(&entry_meta), true);
                             em.emit_dir(&target, mode, mtime_of(&entry_meta))?;
                         } else if file_type.is_symlink() {
                             em.emit_symlink(&target, entry.path(), &entry_meta)?;
@@ -441,7 +670,9 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let target = if dest_is_dir {
+                    let target = if job.parents {
+                        base
+                    } else if dest_is_dir {
                         join_rel(dest, &name)
                     } else {
                         dest.to_owned()
@@ -475,6 +706,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src/sub")).unwrap();
         fs::create_dir_all(dir.join("root")).unwrap();
+        fs::create_dir_all(dir.join("tmp")).unwrap();
         fs::write(dir.join("src/a.txt"), "a").unwrap();
         fs::write(dir.join("src/sub/b.txt"), "b").unwrap();
         dir
@@ -484,6 +716,7 @@ mod tests {
         CopyJob {
             src_root,
             ignore: None,
+            exclude: None,
             sources: sources
                 .iter()
                 .map(|s| Source::Path((*s).to_owned()))
@@ -493,12 +726,15 @@ mod tests {
             owner: None,
             mode: None,
             extract: false,
+            parents: false,
+            checksum: None,
+            tmp_dir: Box::leak(dir.join("tmp").into_boxed_path()),
             rootfs: Box::leak(dir.join("root").into_boxed_path()),
             created_by: "COPY test",
         }
     }
 
-    fn entries(layer: &NewLayer) -> Vec<(String, u64, u64)> {
+    fn entries(layer: &NewLayer) -> Vec<(String, u64, u64, u32)> {
         let mut raw = Vec::new();
         GzDecoder::new(&layer.tar_gz[..])
             .read_to_end(&mut raw)
@@ -514,7 +750,12 @@ mod tests {
                     .to_string_lossy()
                     .trim_end_matches('/')
                     .to_owned();
-                (path, e.header().uid().unwrap(), e.header().gid().unwrap())
+                (
+                    path,
+                    e.header().uid().unwrap(),
+                    e.header().gid().unwrap(),
+                    e.header().mode().unwrap(),
+                )
             })
             .collect()
     }
@@ -565,47 +806,43 @@ mod tests {
         assert!(build_copy_layer(&job(&dir, &src, &["a.txt", "sub"], "/d")).is_err());
         assert!(build_copy_layer(&job(&dir, &src, &["missing"], "/d/")).is_err());
         assert!(build_copy_layer(&job(&dir, &src, &["../outside"], "/d/")).is_err());
-        assert!(build_copy_layer(&job(&dir, &src, &["http://x/y"], "/d/")).is_err());
     }
 
     #[test]
-    fn dockerignore_is_honoured() {
+    fn dockerignore_and_exclude() {
         let dir = scratch("ignore");
         let src = dir.join("src");
         let ig = Ignore::parse("sub");
         let mut j = job(&dir, &src, &["."], "/app");
         j.ignore = Some(&ig);
-        let layer = build_copy_layer(&j).unwrap();
-        assert_eq!(names(&layer), vec!["app", "app/a.txt"]);
+        assert_eq!(
+            names(&build_copy_layer(&j).unwrap()),
+            vec!["app", "app/a.txt"]
+        );
 
         let mut j = job(&dir, &src, &["sub"], "/app");
         j.ignore = Some(&ig);
         assert!(build_copy_layer(&j).is_err());
+
+        let ex = Ignore::parse("**/b.txt");
+        let mut j = job(&dir, &src, &["."], "/app");
+        j.exclude = Some(&ex);
+        assert_eq!(
+            names(&build_copy_layer(&j).unwrap()),
+            vec!["app", "app/a.txt", "app/sub"]
+        );
     }
 
     #[test]
-    fn content_key_ignores_mtime_but_not_content() {
-        let dir = scratch("key");
+    fn parents_keep_the_source_structure() {
+        let dir = scratch("parents");
         let src = dir.join("src");
-        let (_, k1) = build_copy_layer_keyed(&job(&dir, &src, &["."], "/app")).unwrap();
-
-        let f = fs::File::options()
-            .write(true)
-            .open(src.join("a.txt"))
-            .unwrap();
-        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
-            .unwrap();
-        let (_, k2) = build_copy_layer_keyed(&job(&dir, &src, &["."], "/app")).unwrap();
-        assert_eq!(k1, k2);
-
-        fs::write(src.join("a.txt"), "changed").unwrap();
-        let (_, k3) = build_copy_layer_keyed(&job(&dir, &src, &["."], "/app")).unwrap();
-        assert_ne!(k1, k3);
-
-        let mut owned = job(&dir, &src, &["."], "/app");
-        owned.owner = Some((1, 1));
-        let (_, k4) = build_copy_layer_keyed(&owned).unwrap();
-        assert_ne!(k3, k4);
+        let mut j = job(&dir, &src, &["sub/b.txt"], "/out");
+        j.parents = true;
+        assert_eq!(
+            names(&build_copy_layer(&j).unwrap()),
+            vec!["out", "out/sub", "out/sub/b.txt"]
+        );
     }
 
     #[test]
@@ -647,5 +884,82 @@ mod tests {
             names(&build_copy_layer(&j).unwrap()),
             vec!["opt", "opt/pkg.tar"]
         );
+    }
+
+    #[test]
+    fn content_key_ignores_mtime_but_not_content() {
+        let dir = scratch("key");
+        let src = dir.join("src");
+        let (_, k1) = build_copy_layer_keyed(&job(&dir, &src, &["."], "/app")).unwrap();
+
+        let f = fs::File::options()
+            .write(true)
+            .open(src.join("a.txt"))
+            .unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let (_, k2) = build_copy_layer_keyed(&job(&dir, &src, &["."], "/app")).unwrap();
+        assert_eq!(k1, k2);
+
+        fs::write(src.join("a.txt"), "changed").unwrap();
+        let (_, k3) = build_copy_layer_keyed(&job(&dir, &src, &["."], "/app")).unwrap();
+        assert_ne!(k1, k3);
+
+        let mut owned = job(&dir, &src, &["."], "/app");
+        owned.owner = Some((1, 1));
+        let (_, k4) = build_copy_layer_keyed(&owned).unwrap();
+        assert_ne!(k3, k4);
+    }
+
+    #[test]
+    fn chmod_octal_and_symbolic() {
+        assert_eq!(parse_chmod("755").unwrap(), ModeSpec::Octal(0o755));
+        let apply = |spec: &str, mode: u32, dir: bool| parse_chmod(spec).unwrap().apply(mode, dir);
+        assert_eq!(apply("u+x", 0o644, false), 0o744);
+        assert_eq!(apply("go-w", 0o666, false), 0o644);
+        assert_eq!(apply("a=r", 0o755, false), 0o444);
+        assert_eq!(apply("u=rwx,g=rx,o=", 0o644, false), 0o750);
+        assert_eq!(apply("g=u", 0o700, false), 0o770);
+        assert_eq!(apply("+X", 0o644, true), 0o755);
+        assert_eq!(apply("+X", 0o644, false), 0o644);
+        assert_eq!(apply("u+s", 0o755, false), 0o4755);
+        assert_eq!(apply("+t", 0o777, true), 0o1777);
+        assert!(parse_chmod("u+q").is_err());
+        assert!(parse_chmod("rwx").is_err());
+        assert!(parse_chmod("").is_err());
+    }
+
+    #[test]
+    fn chmod_applies_to_copied_entries() {
+        let dir = scratch("chmod");
+        let src = dir.join("src");
+        let mut j = job(&dir, &src, &["a.txt"], "/bin/tool");
+        j.mode = Some(parse_chmod("0755").unwrap());
+        assert_eq!(entries(&build_copy_layer(&j).unwrap())[1].3, 0o755);
+
+        let mut j = job(&dir, &src, &["a.txt"], "/bin/tool");
+        j.mode = Some(parse_chmod("a+x").unwrap());
+        let mode = entries(&build_copy_layer(&j).unwrap())[1].3;
+        assert_eq!(mode & 0o111, 0o111);
+    }
+
+    #[test]
+    fn urls_and_checksums() {
+        assert_eq!(
+            url_file_name("https://h.io/a/b.tgz?x=1").as_deref(),
+            Some("b.tgz")
+        );
+        assert_eq!(url_file_name("http://h.io/file").as_deref(), Some("file"));
+        assert_eq!(url_file_name("http://h.io/dir/").as_deref(), Some("dir"));
+        assert_eq!(url_file_name("https://h.io"), None);
+
+        let dir = scratch("sum");
+        let file = dir.join("src/a.txt");
+        let good = format!("sha256:{}", sha256_file(&file).unwrap());
+        assert!(verify_checksum(&file, &good).is_ok());
+        assert!(verify_checksum(&file, &format!("sha512:{}", sha512_file(&file).unwrap())).is_ok());
+        assert!(verify_checksum(&file, "sha256:00").is_err());
+        assert!(verify_checksum(&file, "md5:00").is_err());
+        assert!(verify_checksum(&file, "nocolon").is_err());
     }
 }
