@@ -59,7 +59,8 @@ fn read_json(path: &Path) -> Value {
 }
 
 fn blob(out: &Path, digest: &str) -> PathBuf {
-    out.join("blobs/sha256").join(digest.strip_prefix("sha256:").unwrap())
+    out.join("blobs/sha256")
+        .join(digest.strip_prefix("sha256:").unwrap())
 }
 
 struct Image {
@@ -71,7 +72,10 @@ struct Image {
 
 fn load(out: &Path) -> Image {
     let index = read_json(&out.join("index.json"));
-    let manifest = read_json(&blob(out, index["manifests"][0]["digest"].as_str().unwrap()));
+    let manifest = read_json(&blob(
+        out,
+        index["manifests"][0]["digest"].as_str().unwrap(),
+    ));
     let config = read_json(&blob(out, manifest["config"]["digest"].as_str().unwrap()));
     let layers = manifest["layers"]
         .as_array()
@@ -84,7 +88,11 @@ fn load(out: &Path) -> Image {
             )
         })
         .collect();
-    Image { manifest, config, layers }
+    Image {
+        manifest,
+        config,
+        layers,
+    }
 }
 
 /// Unpack all layers in order (whiteouts are not applied: the tests below do not delete).
@@ -147,7 +155,10 @@ CMD ["/opt/app/main.sh"]
 
     // WORKDIR + three COPY instructions.
     assert_eq!(image.layers.len(), 4);
-    assert_eq!(image.config["rootfs"]["diff_ids"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        image.config["rootfs"]["diff_ids"].as_array().unwrap().len(),
+        4
+    );
     assert!(image.config["created"].is_string());
     assert!(image.config["history"].as_array().unwrap().len() >= 9);
 
@@ -157,22 +168,45 @@ CMD ["/opt/app/main.sh"]
     assert_eq!(cfg["Cmd"], serde_json::json!(["/opt/app/main.sh"]));
     assert!(cfg["ExposedPorts"]["8080/tcp"].is_object());
     assert_eq!(cfg["Labels"]["org.example.version"], "1.0");
-    assert!(cfg["Env"].as_array().unwrap().contains(&Value::from("APP_VERSION=1.0")));
+    assert!(cfg["Env"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::from("APP_VERSION=1.0")));
 
     let rootfs = root.join("rootfs");
     extract(&image, &rootfs);
-    assert_eq!(fs::read_to_string(rootfs.join("srv/app/hello.txt")).unwrap(), "hi\n");
+    assert_eq!(
+        fs::read_to_string(rootfs.join("srv/app/hello.txt")).unwrap(),
+        "hi\n"
+    );
     assert_eq!(mode(&rootfs.join("opt/app/main.sh")), 0o755);
-    assert!(!rootfs.join("opt/app/secret").exists(), ".dockerignore was ignored");
-    assert_eq!(fs::read_to_string(rootfs.join("etc/motd")).unwrap(), "welcome to 1.0\n");
+    assert!(
+        !rootfs.join("opt/app/secret").exists(),
+        ".dockerignore was ignored"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("etc/motd")).unwrap(),
+        "welcome to 1.0\n"
+    );
 
     // --build-arg overrides the ARG default, in the config and in the heredoc.
-    expect_success(&rbuild(&ctx, &root, "out2", &["--build-arg", "VERSION=2.0"]));
+    expect_success(&rbuild(
+        &ctx,
+        &root,
+        "out2",
+        &["--build-arg", "VERSION=2.0"],
+    ));
     let image = load(&root.join("out2"));
-    assert_eq!(image.config["config"]["Labels"]["org.example.version"], "2.0");
+    assert_eq!(
+        image.config["config"]["Labels"]["org.example.version"],
+        "2.0"
+    );
     let rootfs = root.join("rootfs2");
     extract(&image, &rootfs);
-    assert_eq!(fs::read_to_string(rootfs.join("etc/motd")).unwrap(), "welcome to 2.0\n");
+    assert_eq!(
+        fs::read_to_string(rootfs.join("etc/motd")).unwrap(),
+        "welcome to 2.0\n"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -191,11 +225,18 @@ fn multi_stage_copy_from() {
 
     expect_success(&rbuild(&ctx, &root, "out", &[]));
     let image = load(&root.join("out"));
-    assert_eq!(image.layers.len(), 1, "only the last stage's layers are in the image");
+    assert_eq!(
+        image.layers.len(),
+        1,
+        "only the last stage's layers are in the image"
+    );
 
     let rootfs = root.join("rootfs");
     extract(&image, &rootfs);
-    assert_eq!(fs::read_to_string(rootfs.join("final.txt")).unwrap(), "from the first stage\n");
+    assert_eq!(
+        fs::read_to_string(rootfs.join("final.txt")).unwrap(),
+        "from the first stage\n"
+    );
     assert!(!rootfs.join("from-first.txt").exists());
     assert!(!rootfs.join("unused.txt").exists());
 
@@ -212,7 +253,9 @@ fn add_extracts_archives_and_chmod_is_symbolic() {
     let mut header = tar::Header::new_gnu();
     header.set_size(5);
     header.set_mode(0o644);
-    archive.append_data(&mut header, "pkg/data.txt", &b"inner"[..]).unwrap();
+    archive
+        .append_data(&mut header, "pkg/data.txt", &b"inner"[..])
+        .unwrap();
     write(&ctx.join("pkg.tar"), archive.into_inner().unwrap());
 
     write(
@@ -223,7 +266,10 @@ fn add_extracts_archives_and_chmod_is_symbolic() {
     expect_success(&rbuild(&ctx, &root, "out", &[]));
     let rootfs = root.join("rootfs");
     extract(&load(&root.join("out")), &rootfs);
-    assert_eq!(fs::read_to_string(rootfs.join("opt/pkg/data.txt")).unwrap(), "inner");
+    assert_eq!(
+        fs::read_to_string(rootfs.join("opt/pkg/data.txt")).unwrap(),
+        "inner"
+    );
     assert_eq!(mode(&rootfs.join("bin/tool")) & 0o100, 0o100);
 
     let _ = fs::remove_dir_all(&root);
@@ -238,8 +284,14 @@ fn errors_are_reported() {
     let output = rbuild(&ctx, &root, "out", &[]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("source not found"), "unexpected error: {stderr}");
-    assert!(stderr.contains("COPY nothere /x"), "the failing instruction is not named: {stderr}");
+    assert!(
+        stderr.contains("source not found"),
+        "unexpected error: {stderr}"
+    );
+    assert!(
+        stderr.contains("COPY nothere /x"),
+        "the failing instruction is not named: {stderr}"
+    );
 
     write(&ctx.join("Dockerfile"), "FROM scratch\nFROBNICATE now\n");
     let output = rbuild(&ctx, &root, "out", &[]);
@@ -290,24 +342,52 @@ EOF
 
     let rootfs = root.join("rootfs");
     extract(&image, &rootfs);
-    assert_eq!(fs::read_to_string(rootfs.join("marker")).unwrap(), "built\n");
-    assert_eq!(fs::read_to_string(rootfs.join("greeting")).unwrap(), "hello\n");
+    assert_eq!(
+        fs::read_to_string(rootfs.join("marker")).unwrap(),
+        "built\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("greeting")).unwrap(),
+        "hello\n"
+    );
     assert_eq!(fs::read_to_string(rootfs.join("ok")).unwrap(), "ok\n");
-    assert_eq!(fs::read_to_string(rootfs.join("copied.txt")).unwrap(), "from the context\n");
-    assert_eq!(fs::read_to_string(rootfs.join("secret-copy")).unwrap(), "s3cret");
-    assert_eq!(fs::read_to_string(rootfs.join("heredoc-1")).unwrap(), "one\n");
-    assert_eq!(fs::read_to_string(rootfs.join("heredoc-2")).unwrap(), "two\n");
-    assert!(!rootfs.join("scratch/f").exists(), "tmpfs content leaked into a layer");
+    assert_eq!(
+        fs::read_to_string(rootfs.join("copied.txt")).unwrap(),
+        "from the context\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("secret-copy")).unwrap(),
+        "s3cret"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("heredoc-1")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("heredoc-2")).unwrap(),
+        "two\n"
+    );
+    assert!(
+        !rootfs.join("scratch/f").exists(),
+        "tmpfs content leaked into a layer"
+    );
 
     // A second build with the same cache directory reuses every RUN layer.
     let first = layer_digests(&image);
     let output = rbuild(&ctx, &root, "out2", &["--secret", &secret]);
     expect_success(&output);
-    assert_eq!(first, layer_digests(&load(&root.join("out2"))), "RUN layers were not cached");
+    assert_eq!(
+        first,
+        layer_digests(&load(&root.join("out2"))),
+        "RUN layers were not cached"
+    );
 
     // Changing the command invalidates its layer and the ones after it.
     let dockerfile = fs::read_to_string(ctx.join("Dockerfile")).unwrap();
-    write(&ctx.join("Dockerfile"), dockerfile.replace("echo built", "echo rebuilt"));
+    write(
+        &ctx.join("Dockerfile"),
+        dockerfile.replace("echo built", "echo rebuilt"),
+    );
     expect_success(&rbuild(&ctx, &root, "out3", &["--secret", &secret]));
     let third = layer_digests(&load(&root.join("out3")));
     assert_eq!(first[0], third[0]);
