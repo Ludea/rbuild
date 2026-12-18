@@ -1,23 +1,26 @@
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, BufReader, Read},
     path::{Component, Path},
 };
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use tar::Archive;
 
 const WH_PREFIX: &str = ".wh.";
 const WH_OPAQUE: &str = ".wh..wh..opq";
 
-fn open<'a>(media_type: &str, data: &'a [u8]) -> Archive<Box<dyn Read + 'a>> {
-    let reader: Box<dyn Read + 'a> = if media_type.ends_with("gzip") {
-        Box::new(GzDecoder::new(data))
+fn open(media_type: &str, path: &Path) -> Result<Archive<Box<dyn Read>>> {
+    let file = BufReader::new(
+        fs::File::open(path).with_context(|| format!("cannot open layer {}", path.display()))?,
+    );
+    let reader: Box<dyn Read> = if media_type.ends_with("gzip") {
+        Box::new(GzDecoder::new(file))
     } else {
-        Box::new(data)
+        Box::new(file)
     };
-    Archive::new(reader)
+    Ok(Archive::new(reader))
 }
 
 fn remove_any(path: &Path) -> io::Result<()> {
@@ -29,21 +32,24 @@ fn remove_any(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Apply one layer on top of `dest`, honouring OCI whiteouts.
-/// Whiteouts are applied in a first pass so that an opaque marker never
-/// deletes files shipped by the same layer, whatever the tar ordering.
-pub fn unpack_layer(media_type: &str, data: &[u8], dest: &Path) -> Result<()> {
+/// Apply one layer (a file in the blob store) on top of `dest`, honouring OCI
+/// whiteouts. Whiteouts are applied in a first pass so that an opaque marker
+/// never deletes files shipped by the same layer, whatever the tar ordering.
+pub fn unpack_layer(media_type: &str, path: &Path, dest: &Path) -> Result<()> {
     // Pass 1: whiteouts only.
-    for entry in open(media_type, data).entries()? {
+    for entry in open(media_type, path)?.entries()? {
         let entry = entry?;
-        let path = entry.path()?.into_owned();
-        if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            bail!("layer entry escapes the rootfs: {}", path.display());
+        let entry_path = entry.path()?.into_owned();
+        if entry_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            bail!("layer entry escapes the rootfs: {}", entry_path.display());
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let parent = dest.join(path.parent().unwrap_or(Path::new("")));
+        let parent = dest.join(entry_path.parent().unwrap_or(Path::new("")));
 
         if name == WH_OPAQUE {
             if parent.is_dir() {
@@ -57,7 +63,7 @@ pub fn unpack_layer(media_type: &str, data: &[u8], dest: &Path) -> Result<()> {
     }
 
     // Pass 2: regular entries.
-    let mut archive = open(media_type, data);
+    let mut archive = open(media_type, path)?;
     archive.set_preserve_permissions(true);
     archive.set_unpack_xattrs(true);
     archive.set_overwrite(true);

@@ -5,8 +5,9 @@ use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf
 use anyhow::{bail, Context, Result};
 use rbuild_exec::step::{run_step, MountSpec, RunSpec};
 use rbuild_image::{
-    layout::{compress_layer, sha256_hex, NewLayer, OCI_LAYER_GZIP},
+    layout::{finish_layer, sha256_hex, NewLayer, OCI_LAYER_GZIP},
     pull::Layer,
+    store::BlobStore,
     unpack::unpack_layer,
 };
 use rbuild_parser::{
@@ -143,6 +144,8 @@ pub struct Ctx {
     pub allow_insecure: bool,
     /// Directory of the persistent `RUN --mount=type=cache` directories.
     pub mount_cache_dir: PathBuf,
+    /// Where layers produced by this build are stored.
+    pub store: BlobStore,
 }
 
 impl Ctx {
@@ -178,16 +181,13 @@ impl Ctx {
 
     fn push_layer(&mut self, layer: NewLayer, created_by: &str) {
         self.state.add_layer(&layer.diff_id, created_by);
-        self.layers.push(Layer {
-            media_type: OCI_LAYER_GZIP.to_owned(),
-            data: layer.tar_gz,
-        });
+        self.layers.push(layer.to_layer());
     }
 
     /// Unpack the layers that are not in the rootfs yet.
     pub fn materialize(&mut self) -> Result<()> {
         for layer in &self.layers[self.applied..] {
-            unpack_layer(&layer.media_type, &layer.data, &self.rootfs)?;
+            unpack_layer(&layer.media_type, &layer.path, &self.rootfs)?;
         }
         self.applied = self.layers.len();
         Ok(())
@@ -423,7 +423,8 @@ impl Ctx {
             return Ok(None);
         }
 
-        let mut tar = tar::Builder::new(Vec::new());
+        let raw = self.store.temp();
+        let mut tar = tar::Builder::new(fs::File::create(raw.path())?);
         for dir in &missing {
             let path = self.rootfs.join(dir);
             fs::create_dir(&path)?;
@@ -438,7 +439,8 @@ impl Ctx {
             header.set_mtime(0);
             tar.append_data(&mut header, dir, std::io::empty())?;
         }
-        Ok(Some(compress_layer(tar.into_inner()?, created_by)?))
+        tar.into_inner()?;
+        Ok(Some(finish_layer(&self.store, raw.path(), created_by)?))
     }
 
     /// The command line of a RUN, and the body of a shebang heredoc script when
@@ -658,7 +660,7 @@ impl Ctx {
             insecure: opts.insecure,
         };
 
-        let layer = run_step(&self.rootfs, &step_dir, &spec, raw)?;
+        let layer = run_step(&self.store, &self.rootfs, &step_dir, &spec, raw)?;
         let _ = fs::remove_dir_all(&step_dir);
         Ok(layer)
     }
@@ -761,12 +763,13 @@ impl Ctx {
             parents,
             checksum,
             tmp_dir: &tmp_dir,
+            store: &self.store,
             rootfs: &self.rootfs,
             created_by: raw,
         };
         let (layer, content_key) = build_copy_layer_keyed(&job)?;
 
-        unpack_layer(OCI_LAYER_GZIP, &layer.tar_gz, &self.rootfs)?;
+        unpack_layer(OCI_LAYER_GZIP, &layer.path, &self.rootfs)?;
         self.advance_chain("COPY", &content_key);
         self.push_layer(layer, raw);
         self.applied = self.layers.len();

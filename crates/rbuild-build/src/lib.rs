@@ -39,6 +39,7 @@ use anyhow::{Context, Result};
 use rbuild_image::{
     layout::LayoutWriter,
     pull::{pull, Layer, Platform, PulledImage},
+    store::BlobStore,
     unpack::unpack_layer,
 };
 use rbuild_parser::{expand::expand_word, parse, Dockerfile, Instruction, Stage, Stages};
@@ -125,6 +126,13 @@ pub async fn build(df: &Dockerfile, opts: &BuildOptions, out: &Path, tag: &str) 
     fs::create_dir_all(&opts.work_dir)?;
     let work = opts.work_dir.canonicalize()?;
 
+    // Layers live in the cache's blob store when there is one, else in the scratch directory.
+    let cache = opts.cache_dir.as_deref().map(Cache::open).transpose()?;
+    let store = match &cache {
+        Some(cache) => cache.store().clone(),
+        None => BlobStore::open(&work.join("blobs"))?,
+    };
+
     let mut builder = Build {
         stages: &stages,
         opts,
@@ -132,7 +140,8 @@ pub async fn build(df: &Dockerfile, opts: &BuildOptions, out: &Path, tag: &str) 
         global,
         target_platform,
         ignore: Ignore::parse(opts.dockerignore.as_deref().unwrap_or("")),
-        cache: opts.cache_dir.as_deref().map(Cache::open).transpose()?,
+        cache,
+        store,
         mount_cache_dir: match &opts.cache_dir {
             Some(dir) => dir.join("mounts"),
             None => work.join("cache-mounts"),
@@ -178,6 +187,7 @@ struct Build<'a> {
     target_platform: Platform,
     ignore: Ignore,
     cache: Option<Cache>,
+    store: BlobStore,
     mount_cache_dir: PathBuf,
     work: PathBuf,
     names: Vec<Option<String>>,
@@ -265,7 +275,7 @@ impl Build<'_> {
         if self.ext_roots.contains_key(image) {
             return Ok(());
         }
-        let pulled = pull(image, &self.target_platform)
+        let pulled = pull(image, &self.target_platform, &self.store)
             .await
             .with_context(|| format!("cannot pull {image} for --from"))?;
         let rootfs = self
@@ -274,7 +284,7 @@ impl Build<'_> {
             .join("rootfs");
         fs::create_dir_all(&rootfs)?;
         for layer in &pulled.layers {
-            unpack_layer(&layer.media_type, &layer.data, &rootfs)?;
+            unpack_layer(&layer.media_type, &layer.path, &rootfs)?;
         }
         self.ext_roots.insert(image.to_owned(), rootfs);
         Ok(())
@@ -295,7 +305,7 @@ impl Build<'_> {
             None if image == "scratch" => scratch(&self.stage_platform(&stage)?),
             None => {
                 let platform = self.stage_platform(&stage)?;
-                pull(&image, &platform)
+                pull(&image, &platform, &self.store)
                     .await
                     .with_context(|| format!("line {}: FROM {image}", stage.line))?
             }
@@ -342,6 +352,7 @@ impl Build<'_> {
             ssh_sock: self.opts.ssh_sock.clone(),
             allow_insecure: self.opts.allow_insecure,
             mount_cache_dir: self.mount_cache_dir.clone(),
+            store: self.store.clone(),
         };
 
         // Triggers inherited from the base image run before the stage's own instructions.

@@ -1,18 +1,25 @@
-use std::fmt;
+use std::{fmt, fs, path::PathBuf};
 
 use anyhow::{bail, Context, Result};
 use oci_client::{
     client::ClientConfig,
     manifest::{self, ImageIndexEntry},
     secrets::RegistryAuth,
-    Client, Reference,
+    Client, Reference, RegistryOperation,
 };
+use tokio::io::AsyncWriteExt;
 
-/// A layer blob exactly as stored in the registry (compressed).
+use crate::{layout::sha256_file, store::BlobStore};
+
+/// A layer blob exactly as stored in the registry (compressed), kept in a
+/// [`BlobStore`].
 #[derive(Clone)]
 pub struct Layer {
     pub media_type: String,
-    pub data: Vec<u8>,
+    pub path: PathBuf,
+    /// sha256 (hex) of the blob.
+    pub digest: String,
+    pub size: u64,
 }
 
 /// A pulled image: ordered layers (base first) and the raw image config JSON.
@@ -76,13 +83,20 @@ fn normalize_arch(arch: &str) -> String {
     .to_owned()
 }
 
-/// Pull an image anonymously for `platform`. Only gzip and uncompressed layers
-/// are accepted.
-pub async fn pull(reference: &str, platform: &Platform) -> Result<PulledImage> {
+const ACCEPTED_MEDIA_TYPES: [&str; 3] = [
+    manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
+    manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
+    manifest::IMAGE_LAYER_MEDIA_TYPE,
+];
+
+/// Pull an image anonymously for `platform`. Layers are streamed straight into
+/// `store` (and skipped when the store already has them); only gzip and
+/// uncompressed layers are accepted.
+pub async fn pull(reference: &str, platform: &Platform, store: &BlobStore) -> Result<PulledImage> {
     let reference: Reference = reference.parse().context("invalid image reference")?;
 
     let wanted = platform.clone();
-    let config = ClientConfig {
+    let client = Client::new(ClientConfig {
         platform_resolver: Some(Box::new(move |entries: &[ImageIndexEntry]| {
             entries
                 .iter()
@@ -99,32 +113,56 @@ pub async fn pull(reference: &str, platform: &Platform) -> Result<PulledImage> {
                 .map(|e| e.digest.clone())
         })),
         ..Default::default()
-    };
-    let client = Client::new(config);
+    });
 
-    let accepted = vec![
-        manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
-        manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
-        manifest::IMAGE_LAYER_MEDIA_TYPE,
-    ];
-
-    let image = client
-        .pull(&reference, &RegistryAuth::Anonymous, accepted)
+    let auth = RegistryAuth::Anonymous;
+    client
+        .auth(&reference, &auth, RegistryOperation::Pull)
         .await
-        .with_context(|| format!("registry pull failed for platform {platform}"))?;
+        .with_context(|| format!("registry authentication failed for {reference}"))?;
+    let (manifest, _digest, config_json) = client
+        .pull_manifest_and_config(&reference, &auth)
+        .await
+        .with_context(|| format!("cannot pull the manifest of {reference} for {platform}"))?;
 
-    let layers = image
-        .layers
-        .iter()
-        .map(|l| Layer {
-            media_type: l.media_type.clone(),
-            data: l.data.to_vec(),
-        })
-        .collect();
+    let mut layers = Vec::new();
+    for descriptor in &manifest.layers {
+        if !ACCEPTED_MEDIA_TYPES.contains(&descriptor.media_type.as_str()) {
+            bail!("unsupported layer media type {}", descriptor.media_type);
+        }
+        let hex = descriptor
+            .digest
+            .strip_prefix("sha256:")
+            .with_context(|| format!("unsupported layer digest {}", descriptor.digest))?;
 
-    let config = serde_json::from_slice(image.config.data.as_ref())
-        .context("image config is not valid JSON")?;
+        if store.contains(hex) {
+            store.touch(hex);
+        } else {
+            let tmp = store.temp();
+            let mut file = tokio::fs::File::create(tmp.path()).await?;
+            client
+                .pull_blob(&reference, descriptor, &mut file)
+                .await
+                .with_context(|| format!("cannot pull layer {hex}"))?;
+            file.flush().await?;
+            drop(file);
 
+            let actual = sha256_file(tmp.path())?;
+            if actual != hex {
+                bail!("layer {hex} is corrupted (downloaded content hashes to {actual})");
+            }
+            store.commit(&tmp, hex)?;
+        }
+
+        layers.push(Layer {
+            media_type: descriptor.media_type.clone(),
+            path: store.path(hex),
+            digest: hex.to_owned(),
+            size: fs::metadata(store.path(hex))?.len(),
+        });
+    }
+
+    let config = serde_json::from_str(&config_json).context("image config is not valid JSON")?;
     Ok(PulledImage { layers, config })
 }
 

@@ -1,13 +1,15 @@
 use std::{
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
 use anyhow::Result;
-use flate2::{write::GzEncoder, Compression};
-use rbuild_image::layout::{sha256_hex, NewLayer};
+use rbuild_image::{
+    layout::{finish_layer, NewLayer},
+    store::BlobStore,
+};
 use walkdir::WalkDir;
 
 const OPAQUE_XATTR: &str = "trusted.overlay.opaque";
@@ -21,7 +23,7 @@ fn whiteout_path(rel: &Path) -> PathBuf {
     rel.with_file_name(format!(".wh.{name}"))
 }
 
-fn append_marker(tar: &mut tar::Builder<Vec<u8>>, path: &Path) -> Result<()> {
+fn append_marker<W: Write>(tar: &mut tar::Builder<W>, path: &Path) -> Result<()> {
     let mut h = tar::Header::new_gnu();
     h.set_size(0);
     h.set_mode(0o644);
@@ -33,10 +35,12 @@ fn append_marker(tar: &mut tar::Builder<Vec<u8>>, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Convert an overlayfs upperdir into an OCI layer:
+/// Convert an overlayfs upperdir into an OCI layer stored in `store`:
 /// char device 0:0 -> `.wh.<name>`, opaque dir -> `.wh..wh..opq`.
-pub fn upper_to_layer(upper: &Path, created_by: &str) -> Result<NewLayer> {
-    let mut tar = tar::Builder::new(Vec::new());
+/// The tar is written to disk and compressed in a stream.
+pub fn upper_to_layer(store: &BlobStore, upper: &Path, created_by: &str) -> Result<NewLayer> {
+    let raw = store.temp();
+    let mut tar = tar::Builder::new(BufWriter::new(fs::File::create(raw.path())?));
     tar.follow_symlinks(false);
 
     for entry in WalkDir::new(upper).min_depth(1).sort_by_file_name() {
@@ -62,16 +66,7 @@ pub fn upper_to_layer(upper: &Path, created_by: &str) -> Result<NewLayer> {
         }
     }
 
-    let raw = tar.into_inner()?;
-    let diff_id = format!("sha256:{}", sha256_hex(&raw));
-
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&raw)?;
-    let tar_gz = enc.finish()?;
-
-    Ok(NewLayer {
-        tar_gz,
-        diff_id,
-        created_by: created_by.to_owned(),
-    })
+    // Finishes the archive and flushes the file.
+    tar.into_inner()?.flush()?;
+    finish_layer(store, raw.path(), created_by)
 }

@@ -15,7 +15,10 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
-use rbuild_image::layout::{compress_layer, sha256_file, sha256_hex, sha512_file, NewLayer};
+use rbuild_image::{
+    layout::{finish_layer, sha256_file, sha256_hex, sha512_file, NewLayer},
+    store::BlobStore,
+};
 use walkdir::WalkDir;
 
 use crate::{
@@ -190,6 +193,8 @@ pub struct CopyJob<'a> {
     pub checksum: Option<String>,
     /// Scratch directory for downloads.
     pub tmp_dir: &'a Path,
+    /// Where the resulting layer is stored.
+    pub store: &'a BlobStore,
     /// Current rootfs of the stage, to know which directories already exist.
     pub rootfs: &'a Path,
     pub created_by: &'a str,
@@ -345,7 +350,7 @@ struct Emitter<'a> {
     rootfs: &'a Path,
     owner: (u32, u32),
     mode: Option<ModeSpec>,
-    tar: tar::Builder<Vec<u8>>,
+    tar: tar::Builder<io::BufWriter<fs::File>>,
     /// Directories already in the layer.
     dirs: BTreeSet<String>,
     /// Content key material: everything but mtimes.
@@ -586,11 +591,13 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
             .any(|i| matches!(i, Item::Path(_, m) if m.is_dir()))
         || fs::metadata(job.rootfs.join(dest)).is_ok_and(|m| m.is_dir());
 
+    // The tar is written to disk, never held in memory.
+    let raw = job.store.temp();
     let mut em = Emitter {
         rootfs: job.rootfs,
         owner: job.owner.unwrap_or((0, 0)),
         mode: job.mode.clone(),
-        tar: tar::Builder::new(Vec::new()),
+        tar: tar::Builder::new(io::BufWriter::new(fs::File::create(raw.path())?)),
         dirs: BTreeSet::new(),
         key: Vec::new(),
     };
@@ -691,8 +698,10 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
     }
 
     let content_key = sha256_hex(&em.key);
+    // Finishes the archive and flushes the file.
+    io::Write::flush(&mut em.tar.into_inner()?)?;
     Ok((
-        compress_layer(em.tar.into_inner()?, job.created_by)?,
+        finish_layer(job.store, raw.path(), job.created_by)?,
         content_key,
     ))
 }
@@ -729,6 +738,7 @@ mod tests {
             parents: false,
             checksum: None,
             tmp_dir: Box::leak(dir.join("tmp").into_boxed_path()),
+            store: Box::leak(Box::new(BlobStore::open(&dir.join("blobs")).unwrap())),
             rootfs: Box::leak(dir.join("root").into_boxed_path()),
             created_by: "COPY test",
         }
@@ -736,7 +746,7 @@ mod tests {
 
     fn entries(layer: &NewLayer) -> Vec<(String, u64, u64, u32)> {
         let mut raw = Vec::new();
-        GzDecoder::new(&layer.tar_gz[..])
+        GzDecoder::new(fs::File::open(&layer.path).unwrap())
             .read_to_end(&mut raw)
             .unwrap();
         tar::Archive::new(&raw[..])

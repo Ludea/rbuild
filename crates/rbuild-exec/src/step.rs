@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use anyhow::{bail, Result};
-use rbuild_image::layout::NewLayer;
+use rbuild_image::{layout::NewLayer, store::BlobStore};
 
 use crate::{diff::upper_to_layer, overlay::Overlay, run::run_in_bundle};
 
@@ -30,7 +30,13 @@ pub struct RunSpec {
 /// Run one RUN step against `rootfs` (a fully extracted image) and return the
 /// resulting layer. `rootfs` stays untouched (overlayfs lowerdir); `work` is a
 /// scratch directory owned by this step. Requires root.
-pub fn run_step(rootfs: &Path, work: &Path, run: &RunSpec, created_by: &str) -> Result<NewLayer> {
+pub fn run_step(
+    store: &BlobStore,
+    rootfs: &Path,
+    work: &Path,
+    run: &RunSpec,
+    created_by: &str,
+) -> Result<NewLayer> {
     let (upper, owork, bundle) = (work.join("upper"), work.join("work"), work.join("bundle"));
     let merged = bundle.join("rootfs");
     for d in [&upper, &owork, &merged] {
@@ -43,5 +49,5 @@ pub fn run_step(rootfs: &Path, work: &Path, run: &RunSpec, created_by: &str) -> 
     if code != 0 {
         bail!("RUN exited with status {code}");
     }
-    upper_to_layer(&upper, created_by)
+    upper_to_layer(store, &upper, created_by)
 }
