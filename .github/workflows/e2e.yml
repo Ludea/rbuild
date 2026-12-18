@@ -1,0 +1,21 @@
+name: e2e
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System dependencies
+        run: sudo apt-get update && sudo apt-get install -y libseccomp-dev pkg-config cmake
+
+      - name: End-to-end tests (no root, no network)
+        run: cargo test -p rbuild-cli --test e2e
+
+      - name: End-to-end tests (real containers, root)
+        run: sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test -p rbuild-cli --test e2e -- --ignored --nocapture --test-threads=1

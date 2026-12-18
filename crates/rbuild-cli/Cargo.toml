@@ -15,3 +15,8 @@ rbuild-exec = { path = "../rbuild-exec" }
 rbuild-image = { path = "../rbuild-image" }
 rbuild-parser = { path = "../rbuild-parser" }
 tokio = { version = "1", features = ["rt", "macros"] }
+
+[dev-dependencies]
+flate2 = "1"
+serde_json = "1"
+tar = "0.4"
