@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow = "1"
 flate2 = "1"
+git2 = { version = "0.20", default-features = false, features = ["https", "vendored-libgit2"] }
 rbuild-exec = { path = "../rbuild-exec" }
 rbuild-image = { path = "../rbuild-image" }
 rbuild-parser = { path = "../rbuild-parser" }

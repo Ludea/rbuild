@@ -218,6 +218,18 @@ fn apply_owner(path: &Path, opts: &MountOpts) -> Result<()> {
     Ok(())
 }
 
+/// The content of a secret.
+pub fn secret_bytes(source: &SecretSource) -> Result<Vec<u8>> {
+    match source {
+        SecretSource::File(path) => {
+            fs::read(path).with_context(|| format!("cannot read secret file {}", path.display()))
+        }
+        SecretSource::Env(var) => Ok(std::env::var(var)
+            .with_context(|| format!("environment variable {var} is not set"))?
+            .into_bytes()),
+    }
+}
+
 /// Create what the mount needs on the host and describe it for the runtime.
 pub fn resolve(
     opts: &MountOpts,
@@ -290,13 +302,7 @@ pub fn resolve(
                 }
                 return Ok(());
             };
-            let content = match source {
-                SecretSource::File(path) => fs::read(path)
-                    .with_context(|| format!("cannot read secret file {}", path.display()))?,
-                SecretSource::Env(var) => std::env::var(var)
-                    .with_context(|| format!("environment variable {var} is not set"))?
-                    .into_bytes(),
-            };
+            let content = secret_bytes(source)?;
 
             if let Some(var) = &opts.env {
                 out.env

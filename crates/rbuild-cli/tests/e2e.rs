@@ -301,6 +301,34 @@ fn errors_are_reported() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// ADD from a git repository: needs network access.
+#[test]
+#[ignore = "needs network access"]
+fn git_add_clones_a_repository() {
+    let root = scratch("git");
+    let ctx = root.join("ctx");
+    write(
+        &ctx.join("Dockerfile"),
+        "FROM scratch\nADD https://github.com/octocat/Hello-World.git#master /src/\n",
+    );
+    expect_success(&rbuild(&ctx, &root, "out", &[]));
+    let rootfs = root.join("rootfs");
+    extract(&load(&root.join("out")), &rootfs);
+    assert!(rootfs.join("src/README").is_file());
+    assert!(!rootfs.join("src/.git").exists());
+
+    write(
+        &ctx.join("Dockerfile"),
+        "FROM scratch\nADD --keep-git-dir https://github.com/octocat/Hello-World.git#master /src/\n",
+    );
+    expect_success(&rbuild(&ctx, &root, "out2", &[]));
+    let rootfs = root.join("rootfs2");
+    extract(&load(&root.join("out2")), &rootfs);
+    assert!(rootfs.join("src/.git").is_dir());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Real containers: needs root and a registry. Run with `--ignored` under sudo.
 #[test]
 #[ignore = "needs root, overlayfs, cgroups and network access"]

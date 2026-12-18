@@ -7,7 +7,8 @@
 //!   `--network` and `--security`, heredoc scripts (shebangs included).
 //! - COPY/ADD: build context with .dockerignore, globs, `--from`, `--chown`,
 //!   `--chmod` (octal or symbolic), `--exclude`, `--parents`, heredocs, local
-//!   archive extraction, HTTP(S) sources with `--checksum`.
+//!   archive extraction, HTTP(S) sources with `--checksum`, git repositories
+//!   (`ADD https://host/repo.git#ref:subdir`, `--keep-git-dir`).
 //! - ENV, ARG, WORKDIR, USER, CMD, ENTRYPOINT, EXPOSE, VOLUME, LABEL, STOPSIGNAL,
 //!   SHELL, HEALTHCHECK, MAINTAINER, ONBUILD (inherited triggers are executed).
 //!
@@ -17,11 +18,12 @@
 //! COPY contributes a content key that ignores mtimes. Layers are unpacked only
 //! when something needs the filesystem, so a fully cached build unpacks nothing.
 //!
-//! Not supported: git repositories as ADD sources. The RUN network is the host's
+//! Not supported: git over SSH (use https URLs). The RUN network is the host's
 //! (or an empty namespace with `--network=none`): no bridge is created.
 
 mod cache;
 mod copy;
+mod git;
 mod glob;
 mod ignore;
 mod mounts;

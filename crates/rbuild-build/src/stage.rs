@@ -19,8 +19,9 @@ use serde_json::{json, Map, Value};
 use crate::{
     cache::{Cache, Cached},
     copy::{build_copy_layer_keyed, parse_chmod, CopyJob, Source},
+    git,
     ignore::Ignore,
-    mounts::{self, parse_mount, MountEnv, MountOpts, Resolved, SecretSource},
+    mounts::{self, parse_mount, secret_bytes, MountEnv, MountOpts, Resolved, SecretSource},
     state::State,
     util::{is_lone_heredoc, join_posix, parse_duration_ns, resolve_chown, resolve_user},
 };
@@ -94,14 +95,6 @@ fn parse_flag_bool(value: &str) -> Result<bool> {
         "false" => Ok(false),
         other => bail!("invalid boolean {other:?}"),
     }
-}
-
-fn is_git_source(source: &str) -> bool {
-    source.ends_with(".git")
-        || source.contains(".git#")
-        || source.starts_with("git@")
-        || source.starts_with("git://")
-        || source.starts_with("ssh://")
 }
 
 /// `RUN` flags once parsed.
@@ -690,6 +683,7 @@ impl Ctx {
         let mut checksum: Option<String> = None;
         let mut excludes: Vec<String> = Vec::new();
         let mut parents = false;
+        let mut keep_git_dir = false;
         for flag in &args.flags {
             let value = flag
                 .value
@@ -703,8 +697,9 @@ impl Ctx {
                 "exclude" => excludes.push(self.expand(value?)?),
                 "parents" => parents = flag.value.as_deref().map_or(Ok(true), parse_flag_bool)?,
                 "checksum" if is_add => checksum = Some(self.expand(value?)?),
-                // Only meaningful for git sources, which are rejected below.
-                "keep-git-dir" if is_add => {}
+                "keep-git-dir" if is_add => {
+                    keep_git_dir = flag.value.as_deref().map_or(Ok(true), parse_flag_bool)?;
+                }
                 "link" => {}
                 other => bail!("unknown {keyword} flag --{other}"),
             }
@@ -732,8 +727,12 @@ impl Ctx {
             }
 
             let source = self.expand(source)?;
-            if is_add && is_git_source(&source) {
-                bail!("git repositories are not supported as ADD sources: {source}");
+            if is_add && git::is_git_source(&source) {
+                sources.push(Source::Git {
+                    source: git::parse(&source)?,
+                    keep_git_dir,
+                });
+                continue;
             }
             if is_add && (source.starts_with("http://") || source.starts_with("https://")) {
                 sources.push(Source::Url(source));
@@ -745,6 +744,15 @@ impl Ctx {
         let (src_root, from_context) = match from.as_deref() {
             Some(reference) => (self.resolve_from(reference)?, false),
             None => (self.context_dir.clone(), true),
+        };
+
+        let git_token = match self.secrets.get("GIT_AUTH_TOKEN") {
+            Some(secret) => Some(
+                String::from_utf8_lossy(&secret_bytes(secret)?)
+                    .trim()
+                    .to_owned(),
+            ),
+            None => None,
         };
 
         let dest_raw = self.expand(&args.dest)?;
@@ -762,6 +770,7 @@ impl Ctx {
             extract: is_add,
             parents,
             checksum,
+            git_token: git_token.as_deref(),
             tmp_dir: &tmp_dir,
             store: &self.store,
             rootfs: &self.rootfs,

@@ -22,6 +22,7 @@ use rbuild_image::{
 use walkdir::WalkDir;
 
 use crate::{
+    git::{self, GitSource},
     glob::{glob_match, has_meta},
     ignore::Ignore,
 };
@@ -167,6 +168,11 @@ pub enum Source {
     Path(String),
     /// An HTTP(S) URL (ADD only).
     Url(String),
+    /// A git repository (ADD only): its working tree is copied.
+    Git {
+        source: GitSource,
+        keep_git_dir: bool,
+    },
     /// A heredoc body (`COPY <<EOF /dst`), named after its delimiter.
     Inline { name: String, content: String },
 }
@@ -189,8 +195,11 @@ pub struct CopyJob<'a> {
     pub extract: bool,
     /// `--parents`: keep the directory structure of the sources.
     pub parents: bool,
-    /// `--checksum=algo:hex` for URL sources (sha256, sha512).
+    /// `--checksum=algo:hex` for URL sources (sha256, sha512), or a commit id for
+    /// git sources.
     pub checksum: Option<String>,
+    /// Password for private git repositories (the `GIT_AUTH_TOKEN` secret).
+    pub git_token: Option<&'a str>,
     /// Scratch directory for downloads.
     pub tmp_dir: &'a Path,
     /// Where the resulting layer is stored.
@@ -202,8 +211,16 @@ pub struct CopyJob<'a> {
 
 enum Item {
     Path(PathBuf, fs::Metadata),
-    Remote { file: PathBuf, name: String },
-    Inline { name: String, content: String },
+    Remote {
+        file: PathBuf,
+        name: String,
+    },
+    /// A checked-out git repository (or a subdirectory of it).
+    Git(PathBuf),
+    Inline {
+        name: String,
+        content: String,
+    },
 }
 
 fn rel_str(path: &Path) -> String {
@@ -518,6 +535,56 @@ impl Emitter<'_> {
     }
 }
 
+/// Copy the directory `full` into `base`. `.dockerignore` rules (relative to
+/// `rel_src` in the build context) apply only to context directories.
+fn emit_tree(
+    em: &mut Emitter,
+    job: &CopyJob,
+    full: &Path,
+    rel_src: &Path,
+    base: &str,
+    meta: &fs::Metadata,
+    from_context: bool,
+) -> Result<()> {
+    em.ensure_parents(base)?;
+    let mode = em.mode_for(mode_of(meta), true);
+    em.emit_dir(base, mode, mtime_of(meta))?;
+
+    let has_negation = from_context && job.ignore.is_some_and(|ig| ig.has_negation());
+    let mut walk = WalkDir::new(full)
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = entry?;
+        let inner = entry.path().strip_prefix(full)?.to_owned();
+        let skipped = (from_context && is_excluded(job, &rel_src.join(&inner)))
+            || job
+                .exclude
+                .is_some_and(|ig| ig.is_ignored(&rel_str(&inner)));
+        if skipped {
+            if entry.file_type().is_dir() && !has_negation && job.exclude.is_none() {
+                walk.skip_current_dir();
+            }
+            continue;
+        }
+
+        let target = join_rel(base, &rel_str(&inner));
+        let entry_meta = entry.metadata()?;
+        em.ensure_parents(&target)?;
+        let file_type = entry.file_type();
+        if file_type.is_dir() {
+            let mode = em.mode_for(mode_of(&entry_meta), true);
+            em.emit_dir(&target, mode, mtime_of(&entry_meta))?;
+        } else if file_type.is_symlink() {
+            em.emit_symlink(&target, entry.path(), &entry_meta)?;
+        } else if file_type.is_file() {
+            em.emit_file(&target, entry.path(), &entry_meta)?;
+        }
+    }
+    Ok(())
+}
+
 /// Same as [`build_copy_layer_keyed`], without the content key.
 #[cfg(test)]
 pub fn build_copy_layer(job: &CopyJob) -> Result<NewLayer> {
@@ -550,6 +617,21 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
                         .with_context(|| format!("while fetching {url}"))?;
                 }
                 items.push(Item::Remote { file, name });
+            }
+            Source::Git {
+                source,
+                keep_git_dir,
+            } => {
+                fs::create_dir_all(job.tmp_dir)?;
+                let dir = job.tmp_dir.join(format!("git-{}", items.len()));
+                let root = git::fetch(
+                    source,
+                    &dir,
+                    *keep_git_dir,
+                    job.git_token,
+                    job.checksum.as_deref(),
+                )?;
+                items.push(Item::Git(root));
             }
             Source::Path(path) => {
                 let pattern = clean_rel(path)?;
@@ -588,7 +670,7 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
         || has_glob
         || items
             .iter()
-            .any(|i| matches!(i, Item::Path(_, m) if m.is_dir()))
+            .any(|i| matches!(i, Item::Path(_, m) if m.is_dir()) || matches!(i, Item::Git(_)))
         || fs::metadata(job.rootfs.join(dest)).is_ok_and(|m| m.is_dir());
 
     // The tar is written to disk, never held in memory.
@@ -601,8 +683,6 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
         dirs: BTreeSet::new(),
         key: Vec::new(),
     };
-    let has_negation = job.ignore.is_some_and(|ig| ig.has_negation());
-
     for item in &items {
         match item {
             Item::Inline { name, content } => {
@@ -613,6 +693,10 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
                 };
                 em.ensure_parents(&target)?;
                 em.emit_inline(&target, content)?;
+            }
+            Item::Git(dir) => {
+                let meta = fs::symlink_metadata(dir)?;
+                emit_tree(&mut em, job, dir, Path::new(""), dest, &meta, false)?;
             }
             Item::Remote { file, name } => {
                 let target = if dest_is_dir {
@@ -632,42 +716,7 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
                 };
 
                 if meta.is_dir() {
-                    em.ensure_parents(&base)?;
-                    let mode = em.mode_for(mode_of(meta), true);
-                    em.emit_dir(&base, mode, mtime_of(meta))?;
-
-                    let mut walk = WalkDir::new(&full)
-                        .min_depth(1)
-                        .sort_by_file_name()
-                        .into_iter();
-                    while let Some(entry) = walk.next() {
-                        let entry = entry?;
-                        let inner = entry.path().strip_prefix(&full)?.to_owned();
-                        let skipped = is_excluded(job, &rel_src.join(&inner))
-                            || job
-                                .exclude
-                                .is_some_and(|ig| ig.is_ignored(&rel_str(&inner)));
-                        if skipped {
-                            if entry.file_type().is_dir() && !has_negation && job.exclude.is_none()
-                            {
-                                walk.skip_current_dir();
-                            }
-                            continue;
-                        }
-
-                        let target = join_rel(&base, &rel_str(&inner));
-                        let entry_meta = entry.metadata()?;
-                        em.ensure_parents(&target)?;
-                        let file_type = entry.file_type();
-                        if file_type.is_dir() {
-                            let mode = em.mode_for(mode_of(&entry_meta), true);
-                            em.emit_dir(&target, mode, mtime_of(&entry_meta))?;
-                        } else if file_type.is_symlink() {
-                            em.emit_symlink(&target, entry.path(), &entry_meta)?;
-                        } else if file_type.is_file() {
-                            em.emit_file(&target, entry.path(), &entry_meta)?;
-                        }
-                    }
+                    emit_tree(&mut em, job, &full, rel_src, &base, meta, true)?;
                 } else if job.extract && meta.is_file() && is_tar(&full)? {
                     em.ensure_parents(dest)?;
                     em.emit_dir(dest, 0o755, 0)?;
@@ -737,6 +786,7 @@ mod tests {
             extract: false,
             parents: false,
             checksum: None,
+            git_token: None,
             tmp_dir: Box::leak(dir.join("tmp").into_boxed_path()),
             store: Box::leak(Box::new(BlobStore::open(&dir.join("blobs")).unwrap())),
             rootfs: Box::leak(dir.join("root").into_boxed_path()),
