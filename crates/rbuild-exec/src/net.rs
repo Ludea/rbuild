@@ -11,7 +11,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Once,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,6 +27,34 @@ const SUBNET: &str = "10.88.0.0/16";
 const PREFIX_LEN: &str = "16";
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
+static CLEANUP: Once = Once::new();
+
+/// `rbuild-<pid>-<n>` gives back (pid, n).
+fn parse_name(name: &str) -> Option<(u32, u32)> {
+    let (pid, n) = name.strip_prefix("rbuild-")?.split_once('-')?;
+    Some((pid.parse().ok()?, n.parse().ok()?))
+}
+
+/// Delete the namespaces (and veth pairs) of builds that were killed: their
+/// process no longer exists. Namespaces of running builds are left alone.
+fn remove_stale(ip: &Path) {
+    let Ok(entries) = fs::read_dir("/run/netns") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((pid, n)) = parse_name(&name) else {
+            continue;
+        };
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            continue;
+        }
+        let _ = Command::new(ip).args(["netns", "del", &name]).output();
+        let _ = Command::new(ip)
+            .args(["link", "del", &format!("vb{pid:x}{n:x}")])
+            .output();
+    }
+}
 
 /// A command-line tool, looked up in PATH and in the usual system directories
 /// (sudo often drops the sbin ones).
@@ -191,6 +222,7 @@ pub struct BridgeNet {
 impl BridgeNet {
     pub fn setup() -> Result<Self> {
         let ip = tool("ip").context("`ip` (iproute2) was not found")?;
+        CLEANUP.call_once(|| remove_stale(&ip));
         ensure_bridge(&ip).context("cannot set up the bridge")?;
         fs::write("/proc/sys/net/ipv4/ip_forward", "1").context("cannot enable IPv4 forwarding")?;
         ensure_nat().context("cannot set up NAT")?;
@@ -205,7 +237,7 @@ impl BridgeNet {
 
         let id = format!("{pid:x}{n:x}");
         let net = Self {
-            name: format!("rbuild-{id}"),
+            name: format!("rbuild-{pid}-{n}"),
             host_if: format!("vb{id}"),
         };
         let peer_if = format!("vp{id}");
@@ -329,6 +361,14 @@ mod tests {
             let host = octets[2] * 256 + octets[3];
             assert!((2..=65_534).contains(&host), "{address}");
         }
+    }
+
+    #[test]
+    fn namespace_names_round_trip() {
+        assert_eq!(parse_name("rbuild-1234-5"), Some((1234, 5)));
+        assert_eq!(parse_name("rbuild-x-5"), None);
+        assert_eq!(parse_name("other-1-2"), None);
+        assert_eq!(parse_name("rbuild-12"), None);
     }
 
     #[test]

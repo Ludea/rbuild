@@ -126,7 +126,11 @@ pub async fn pull(reference: &str, platform: &Platform, store: &BlobStore) -> Re
         ..Default::default()
     });
 
-    let auth = RegistryAuth::Anonymous;
+    // Private registries: the credentials of `docker login`, else anonymous.
+    let auth = match crate::push::credentials_from_docker_config(reference.registry()) {
+        Some(c) => RegistryAuth::Basic(c.username, c.password),
+        None => RegistryAuth::Anonymous,
+    };
     client
         .auth(&reference, &auth, RegistryOperation::Pull)
         .await
