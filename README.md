@@ -1,0 +1,104 @@
+# rbuild
+
+Build, cache and push OCI images from a Dockerfile, **without Docker**: pure-Rust
+parser and build engine, containers run by [youki](https://github.com/containers/youki)'s
+`libcontainer`, images read and written as OCI layouts.
+
+```sh
+sudo rbuild . --out ./image --tag app:1.0          # build ./Dockerfile
+rbuild push ./image ghcr.io/me/app:1.0            # push it
+rbuild cache prune --older-than 7d --max-size 10G  # clean the cache
+```
+
+## Requirements
+
+- Linux. Building an image with `RUN` steps needs **root** (overlayfs, namespaces,
+  cgroups). Images made only of `FROM`/`COPY`/`ADD`/metadata instructions build
+  without root.
+- `libseccomp` (build time), `libssl` and `pkg-config` (build time, for git over https).
+- `ip` (iproute2) and `iptables` (or `nft`) for the default RUN network; without
+  them RUN steps fall back to the host network, with a warning.
+
+## Commands
+
+### `rbuild [CONTEXT] --out DIR [options]`
+
+| Option | Meaning |
+| --- | --- |
+| `-f, --file` | Dockerfile (default `./Dockerfile`); `<file>.dockerignore` then `<context>/.dockerignore` are read |
+| `-o, --out` | output OCI layout directory |
+| `-t, --tag` | name recorded in the layout (default `rbuild:latest`) |
+| `--build-arg K=V` | build argument (repeatable) |
+| `--target` | stage to build (default: the last one) |
+| `--platform os/arch[/variant]` | target platform (default: the host's) |
+| `--secret id=N,src=FILE` / `id=N,env=VAR` | secret for `RUN --mount=type=secret` |
+| `--ssh default` / `--ssh SOCKET` | SSH agent for `RUN --mount=type=ssh` |
+| `--allow security.insecure` | allow `RUN --security=insecure` |
+| `--network bridge\|host` | network of RUN steps (default `bridge`) |
+| `--cache-dir`, `--no-cache` | layer cache (default `~/.cache/rbuild`) |
+| `--work` | scratch directory (default `/var/lib/rbuild`) |
+| `-q, --quiet` | do not print the executed instructions |
+
+### `rbuild push LAYOUT REFERENCE [--tag NAME] [--username U --password-stdin]`
+
+Streams the layers and sends the manifest byte for byte. Credentials come from the
+flags, then `RBUILD_REGISTRY_USERNAME`/`RBUILD_REGISTRY_PASSWORD`, then the
+`docker login` config (`credsStore` helpers are not run). Pulling private base images
+uses the same `docker login` config. Registries on `localhost` use http.
+
+### `rbuild cache prune|size`
+
+`prune --older-than 7d --max-size 10G [--all]` removes entries unused for a while, then
+least recently used ones; `--all` also clears the persistent `--mount=type=cache` data.
+
+## Dockerfile support
+
+- **FROM**: registry images (any `--platform`), `scratch`, earlier stages; predefined
+  `BUILDPLATFORM`/`TARGETARCH`… args. Only the stages the target needs are built.
+- **RUN**: one layer per instruction; shell and exec forms; heredocs (shebang scripts
+  included); `--mount` (bind, cache, tmpfs, secret, ssh), `--network`, `--security`.
+- **COPY / ADD**: globs, `.dockerignore`, `--from` (stage or image), `--chown`,
+  `--chmod` (octal or symbolic), `--exclude`, `--parents`, `--link` (no effect),
+  heredocs; ADD also extracts local tar/tar.gz archives, downloads http(s) URLs
+  (`--checksum`), and clones git repositories
+  (`ADD https://host/repo.git#ref:subdir`, `--keep-git-dir`, `GIT_AUTH_TOKEN` secret).
+- **Metadata**: `ENV`, `ARG`, `LABEL`, `WORKDIR`, `USER`, `CMD`, `ENTRYPOINT`,
+  `EXPOSE`, `VOLUME`, `STOPSIGNAL`, `SHELL`, `HEALTHCHECK`, `MAINTAINER`, `ONBUILD`
+  (inherited triggers run after `FROM`). Variable expansion with `${VAR:-x}`, `${VAR:+x}`,
+  `${VAR:?x}`.
+
+## Cache
+
+The key of a RUN chains the filesystem so far with the command, its environment,
+working directory, user and the content of bind mounts. COPY contributes a content key
+that ignores mtimes. WORKDIR results are cached too. Layers live on disk in a
+content-addressed store shared with pulled base layers; they are unpacked only when a
+step needs the filesystem, so a fully cached build unpacks nothing.
+
+## Differences from Docker
+
+- The RUN network is a private bridge (`rbuild0`, 10.88.0.0/16, NAT through iptables or
+  nft, IPv4 only), configured with `ip`/`iptables` rather than netlink.
+- Git over SSH is not supported (use https URLs).
+- Layers are gzip or uncompressed (no zstd); pulls are anonymous or use `docker login`.
+- Namespaces left by a build that was killed are removed by the next build.
+
+## Layout
+
+| Crate | Role |
+| --- | --- |
+| `rbuild-parser` | Dockerfile parser, stages, variable expansion |
+| `rbuild-image` | registry pull/push, blob store, layer unpacking, OCI layout writer |
+| `rbuild-exec` | overlayfs + `libcontainer` execution, layer diffing, bridge network |
+| `rbuild-build` | build engine, cache, COPY/ADD, mounts, git |
+| `rbuild-cli` | the `rbuild` binary and the end-to-end tests |
+
+## Tests
+
+```sh
+cargo test                                            # unit tests + end-to-end without root
+sudo -E cargo test -p rbuild-cli --test e2e -- --ignored --nocapture --test-threads=1
+```
+
+The ignored tests need root and network access (real containers, git, and a registry
+when `RBUILD_TEST_REGISTRY=localhost:5000` is set, e.g. `docker run -p 5000:5000 registry:2`).
