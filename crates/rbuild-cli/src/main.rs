@@ -8,6 +8,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use rbuild_build::{build, parse_size, BuildOptions, Cache, DefaultNetwork, SecretSource};
+use rbuild_image::push::{credentials_from_docker_config, push, registry_of, Credentials};
 
 /// Build OCI images from Dockerfiles, without Docker.
 /// Builds require root (overlayfs + libcontainer).
@@ -22,6 +23,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Push an image built by rbuild to a registry
+    Push {
+        /// OCI layout directory written by `rbuild --out`
+        layout: PathBuf,
+        /// Destination, e.g. ghcr.io/me/app:1.0
+        reference: String,
+        /// Image to push when the layout holds several (its `--tag` at build time)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Registry user (default: $RBUILD_REGISTRY_USERNAME, else `docker login` config)
+        #[arg(long)]
+        username: Option<String>,
+        /// Read the registry password from stdin (default: $RBUILD_REGISTRY_PASSWORD)
+        #[arg(long)]
+        password_stdin: bool,
+    },
     /// Inspect or clean the build cache
     Cache {
         #[command(subcommand)]
@@ -184,6 +201,27 @@ fn resolve_ssh(value: Option<&str>) -> Result<Option<PathBuf>> {
     }
 }
 
+/// Explicit credentials (flags, then environment), else the `docker login` config.
+fn registry_credentials(
+    reference: &str,
+    username: Option<String>,
+    password_stdin: bool,
+) -> Result<Option<Credentials>> {
+    let username = username.or_else(|| std::env::var("RBUILD_REGISTRY_USERNAME").ok());
+    let Some(username) = username else {
+        return Ok(credentials_from_docker_config(&registry_of(reference)?));
+    };
+    let password = if password_stdin {
+        std::io::read_to_string(std::io::stdin())?
+            .trim_end()
+            .to_owned()
+    } else {
+        std::env::var("RBUILD_REGISTRY_PASSWORD")
+            .context("a username needs a password: --password-stdin or $RBUILD_REGISTRY_PASSWORD")?
+    };
+    Ok(Some(Credentials { username, password }))
+}
+
 fn cache_command(action: CacheCommand) -> Result<()> {
     match action {
         CacheCommand::Prune {
@@ -255,6 +293,18 @@ async fn build_command(args: BuildArgs) -> Result<()> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Push {
+            layout,
+            reference,
+            tag,
+            username,
+            password_stdin,
+        }) => {
+            let credentials = registry_credentials(&reference, username, password_stdin)?;
+            let digest = push(&layout, &reference, tag.as_deref(), credentials.as_ref()).await?;
+            println!("pushed {reference} ({digest})");
+            Ok(())
+        }
         Some(Command::Cache { action }) => cache_command(action),
         None => build_command(cli.build).await,
     }

@@ -301,6 +301,65 @@ fn errors_are_reported() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Push to a registry and build on top of the pushed image. Needs a registry:
+/// `RBUILD_TEST_REGISTRY=localhost:5000` (e.g. `docker run -p 5000:5000 registry:2`).
+#[test]
+#[ignore = "needs a registry (RBUILD_TEST_REGISTRY)"]
+fn push_then_pull_round_trip() {
+    let Ok(registry) = std::env::var("RBUILD_TEST_REGISTRY") else {
+        eprintln!("skipped: RBUILD_TEST_REGISTRY is not set");
+        return;
+    };
+    let root = scratch("push");
+    let ctx = root.join("ctx");
+    write(&ctx.join("hello.txt"), "pushed content\n");
+    write(
+        &ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY hello.txt /hello.txt\nLABEL pushed=yes\n",
+    );
+    expect_success(&rbuild(&ctx, &root, "out", &[]));
+
+    let reference = format!("{registry}/e2e/app:1");
+    let output = Command::new(env!("CARGO_BIN_EXE_rbuild"))
+        .arg("push")
+        .arg(root.join("out"))
+        .arg(&reference)
+        .output()
+        .unwrap();
+    expect_success(&output);
+
+    // The pushed image is a valid base for another build.
+    write(
+        &ctx.join("Dockerfile"),
+        format!("FROM {reference}\nCOPY hello.txt /second.txt\n"),
+    );
+    expect_success(&rbuild(&ctx, &root, "out2", &[]));
+    let image = load(&root.join("out2"));
+    assert_eq!(image.layers.len(), 2);
+    assert_eq!(image.config["config"]["Labels"]["pushed"], "yes");
+    let rootfs = root.join("rootfs");
+    extract(&image, &rootfs);
+    assert_eq!(
+        fs::read_to_string(rootfs.join("hello.txt")).unwrap(),
+        "pushed content\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("second.txt")).unwrap(),
+        "pushed content\n"
+    );
+
+    // Pushing a missing layout is an error, not a crash.
+    let output = Command::new(env!("CARGO_BIN_EXE_rbuild"))
+        .arg("push")
+        .arg(root.join("nothing"))
+        .arg(&reference)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// ADD from a git repository: needs network access.
 #[test]
 #[ignore = "needs network access"]

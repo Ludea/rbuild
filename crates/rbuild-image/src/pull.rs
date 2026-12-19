@@ -2,7 +2,7 @@ use std::{fmt, fs, path::PathBuf};
 
 use anyhow::{bail, Context, Result};
 use oci_client::{
-    client::ClientConfig,
+    client::{ClientConfig, ClientProtocol},
     manifest::{self, ImageIndexEntry},
     secrets::RegistryAuth,
     Client, Reference, RegistryOperation,
@@ -83,6 +83,16 @@ fn normalize_arch(arch: &str) -> String {
     .to_owned()
 }
 
+/// https everywhere, except for registries on this machine (like Docker does).
+pub(crate) fn protocol_for(registry: &str) -> ClientProtocol {
+    let host = registry.split(':').next().unwrap_or(registry);
+    if host == "localhost" || host.starts_with("127.") {
+        ClientProtocol::HttpsExcept(vec![registry.to_owned()])
+    } else {
+        ClientProtocol::Https
+    }
+}
+
 const ACCEPTED_MEDIA_TYPES: [&str; 3] = [
     manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
     manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
@@ -97,6 +107,7 @@ pub async fn pull(reference: &str, platform: &Platform, store: &BlobStore) -> Re
 
     let wanted = platform.clone();
     let client = Client::new(ClientConfig {
+        protocol: protocol_for(reference.registry()),
         platform_resolver: Some(Box::new(move |entries: &[ImageIndexEntry]| {
             entries
                 .iter()
