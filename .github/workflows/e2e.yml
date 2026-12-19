@@ -25,6 +25,12 @@ jobs:
 
       - name: End-to-end tests (no root, no network)
         run: cargo test -p rbuild-cli --test e2e
+    
+      - name: Which environment do the tests see?
+        run: |
+          echo "job env: RBUILD_TEST_REGISTRY=$RBUILD_TEST_REGISTRY"
+          sudo -E env | grep RBUILD || echo "sudo -E drops RBUILD_TEST_REGISTRY"
+          curl -s -o /dev/null -w "registry HTTP status: %{http_code}\n" http://localhost:5000/v2/ || echo "registry unreachable"
 
       - name: End-to-end tests (real containers, root)
-        run: sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test -p rbuild-cli --test e2e -- --ignored --nocapture --test-threads=1
+        run: sudo env "PATH=$PATH" "HOME=$HOME" "RBUILD_TEST_REGISTRY=$RBUILD_TEST_REGISTRY" cargo test -p rbuild-cli --test e2e -- --ignored --nocapture --test-threads=1 
