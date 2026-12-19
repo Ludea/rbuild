@@ -9,8 +9,10 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use futures_util::StreamExt;
 use oci_client::{
-    client::ClientConfig, secrets::RegistryAuth, Client, Reference, RegistryOperation,
+    client::ClientConfig, errors::OciDistributionError, secrets::RegistryAuth, Client, Reference,
+    RegistryOperation,
 };
 use serde_json::Value;
 use tokio_util::io::ReaderStream;
@@ -105,11 +107,16 @@ pub async fn push(
     );
 
     for digest in blobs {
-        let file = tokio::fs::File::open(blob_path(layout, digest)?)
-            .await
-            .with_context(|| format!("layer {digest} is missing from the layout"))?;
+        let path = blob_path(layout, digest)?;
+        let size = fs::metadata(&path)
+            .with_context(|| format!("layer {digest} is missing from the layout"))?
+            .len();
+        let file = tokio::fs::File::open(&path).await?;
+        let stream = ReaderStream::new(file).map(|chunk| {
+            chunk.map_err(|e| OciDistributionError::GenericError(Some(e.to_string())))
+        });
         client
-            .push_blob_stream(&reference, ReaderStream::new(file), digest)
+            .push_blob_stream(&reference, stream, digest, Some(size))
             .await
             .with_context(|| format!("cannot push {digest}"))?;
     }
