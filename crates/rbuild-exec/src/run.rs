@@ -11,7 +11,7 @@ use nix::{
 };
 use serde_json::{json, Value};
 
-use crate::step::RunSpec;
+use crate::step::{NetworkMode, RunSpec};
 
 /// Build config.json from oci-spec's default runtime spec, patched via JSON
 /// so we only depend on the serialized field names.
@@ -50,7 +50,7 @@ fn spec_json(run: &RunSpec) -> Result<Value> {
     mounts.push(json!({
         "destination": "/etc/resolv.conf",
         "type": "bind",
-        "source": "/etc/resolv.conf",
+        "source": run.resolv_conf.as_deref().unwrap_or(Path::new("/etc/resolv.conf")),
         "options": ["rbind", "ro"],
     }));
 
@@ -63,9 +63,15 @@ fn spec_json(run: &RunSpec) -> Result<Value> {
         }));
     }
 
-    if run.network_none {
+    // The namespaces above have no network entry (host network): add one when asked.
+    let network_namespace = match &run.network {
+        NetworkMode::Host => None,
+        NetworkMode::None => Some(json!({ "type": "network" })),
+        NetworkMode::Netns(path) => Some(json!({ "type": "network", "path": path })),
+    };
+    if let Some(entry) = network_namespace {
         if let Some(ns) = spec["linux"]["namespaces"].as_array_mut() {
-            ns.push(json!({ "type": "network" }));
+            ns.push(entry);
         }
     }
 

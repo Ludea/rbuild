@@ -18,8 +18,11 @@
 //! COPY contributes a content key that ignores mtimes. Layers are unpacked only
 //! when something needs the filesystem, so a fully cached build unpacks nothing.
 //!
-//! Not supported: git over SSH (use https URLs). The RUN network is the host's
-//! (or an empty namespace with `--network=none`): no bridge is created.
+//! RUN steps run on a private bridge network with NAT by default (needs `ip` and
+//! iptables or nft; IPv4 only), on the host's network with `--network=host`, or
+//! without network with `--network=none`.
+//!
+//! Not supported: git over SSH (use https URLs).
 
 mod cache;
 mod copy;
@@ -50,6 +53,7 @@ use serde_json::{json, Value};
 pub use crate::{
     cache::{Cache, PruneReport},
     mounts::SecretSource,
+    stage::DefaultNetwork,
     util::parse_size,
 };
 use crate::{
@@ -83,6 +87,8 @@ pub struct BuildOptions {
     pub ssh_sock: Option<PathBuf>,
     /// Allow `RUN --security=insecure`.
     pub allow_insecure: bool,
+    /// Network of RUN steps without `--network`.
+    pub network: DefaultNetwork,
 }
 
 /// Build the target stage and write the image to `out` (OCI layout).
@@ -355,6 +361,8 @@ impl Build<'_> {
             allow_insecure: self.opts.allow_insecure,
             mount_cache_dir: self.mount_cache_dir.clone(),
             store: self.store.clone(),
+            default_network: self.opts.network,
+            network_warned: false,
         };
 
         // Triggers inherited from the base image run before the stage's own instructions.

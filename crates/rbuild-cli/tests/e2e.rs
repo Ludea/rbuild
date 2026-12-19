@@ -351,6 +351,10 @@ ENV GREETING=hello
 RUN echo $GREETING > /greeting
 RUN --mount=type=tmpfs,target=/scratch --network=none echo x > /scratch/f && echo ok > /ok
 RUN --mount=type=bind,source=hello.txt,target=/mnt/hello.txt cp /mnt/hello.txt /copied.txt
+RUN ip -4 addr show eth0 | grep -q "inet 10.88." && echo bridge > /net-mode
+RUN wget -q -T 20 -O /dev/null http://example.com && echo online > /online
+RUN --network=none if ip link show eth0 >/dev/null 2>&1; then exit 1; fi; echo isolated > /isolated
+RUN --network=host ! ip -4 addr show eth0 2>/dev/null | grep -q "inet 10.88." && echo host > /host-net
 RUN --mount=type=secret,id=tok cat /run/secrets/tok > /secret-copy
 RUN <<EOF
 set -e
@@ -366,7 +370,7 @@ EOF
     let image = load(&root.join("out"));
 
     // Base layer(s) plus one layer per RUN.
-    assert!(image.layers.len() >= 7, "layers: {}", image.layers.len());
+    assert!(image.layers.len() >= 11, "layers: {}", image.layers.len());
 
     let rootfs = root.join("rootfs");
     extract(&image, &rootfs);
@@ -398,6 +402,22 @@ EOF
     assert!(
         !rootfs.join("scratch/f").exists(),
         "tmpfs content leaked into a layer"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("net-mode")).unwrap(),
+        "bridge\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("online")).unwrap(),
+        "online\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("isolated")).unwrap(),
+        "isolated\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("host-net")).unwrap(),
+        "host\n"
     );
 
     // A second build with the same cache directory reuses every RUN layer.

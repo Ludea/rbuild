@@ -3,7 +3,10 @@
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
 use anyhow::{bail, Context, Result};
-use rbuild_exec::step::{run_step, MountSpec, RunSpec};
+use rbuild_exec::{
+    net::{self, BridgeNet},
+    step::{run_step, MountSpec, NetworkMode, RunSpec},
+};
 use rbuild_image::{
     layout::{finish_layer, sha256_hex, NewLayer, OCI_LAYER_GZIP},
     pull::Layer,
@@ -97,10 +100,38 @@ fn parse_flag_bool(value: &str) -> Result<bool> {
     }
 }
 
+/// Network of the RUN steps when they do not say otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DefaultNetwork {
+    /// A private bridge with NAT (Docker's default network).
+    #[default]
+    Bridge,
+    /// The host's network.
+    Host,
+}
+
+/// `RUN --network=...`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Network {
+    Default,
+    Host,
+    None,
+}
+
+impl Network {
+    fn name(self) -> &'static str {
+        match self {
+            Network::Default => "default",
+            Network::Host => "host",
+            Network::None => "none",
+        }
+    }
+}
+
 /// `RUN` flags once parsed.
 struct RunOptions {
     mounts: Vec<MountOpts>,
-    network_none: bool,
+    network: Network,
     insecure: bool,
 }
 
@@ -139,6 +170,10 @@ pub struct Ctx {
     pub mount_cache_dir: PathBuf,
     /// Where layers produced by this build are stored.
     pub store: BlobStore,
+    /// Network of RUN steps without `--network`.
+    pub default_network: DefaultNetwork,
+    /// Whether the "no bridge networking" warning was already printed.
+    pub network_warned: bool,
 }
 
 impl Ctx {
@@ -495,7 +530,7 @@ impl Ctx {
     fn run_options(&self, run: &RunArgs) -> Result<RunOptions> {
         let mut opts = RunOptions {
             mounts: Vec::new(),
-            network_none: false,
+            network: Network::Default,
             insecure: false,
         };
         for flag in &run.flags {
@@ -508,12 +543,14 @@ impl Ctx {
                     let expand = |s: &str| self.expand(s);
                     opts.mounts.push(parse_mount(value?, &expand)?);
                 }
-                "network" => match self.expand(value?)?.as_str() {
-                    "none" => opts.network_none = true,
-                    // The build network is the host's: there is no bridge to create.
-                    "default" | "host" => {}
-                    other => bail!("unknown --network value {other:?}"),
-                },
+                "network" => {
+                    opts.network = match self.expand(value?)?.as_str() {
+                        "default" => Network::Default,
+                        "host" => Network::Host,
+                        "none" => Network::None,
+                        other => bail!("unknown --network value {other:?}"),
+                    }
+                }
                 "security" => match self.expand(value?)?.as_str() {
                     "sandbox" => {}
                     "insecure" => {
@@ -557,7 +594,7 @@ impl Ctx {
         }
         material.push_str(&format!(
             "net={}\0insecure={}\0script={}",
-            opts.network_none,
+            opts.network.name(),
             opts.insecure,
             script.as_deref().unwrap_or("")
         ));
@@ -643,19 +680,52 @@ impl Ctx {
             "" => None,
             user => Some(resolve_user(&self.rootfs, user)?),
         };
+        // The namespace lives as long as `bridge`, i.e. until the end of this function.
+        let (network, bridge) = self.resolve_network(opts.network)?;
+        let resolv_conf = match bridge {
+            Some(_) => Some(net::container_resolv_conf(&tmp)?),
+            None => None,
+        };
         let spec = RunSpec {
             args,
             env,
             cwd: self.state.workdir.clone(),
             user,
             mounts: resolved.mounts,
-            network_none: opts.network_none,
+            network,
+            resolv_conf,
             insecure: opts.insecure,
         };
 
         let layer = run_step(&self.store, &self.rootfs, &step_dir, &spec, raw)?;
         let _ = fs::remove_dir_all(&step_dir);
         Ok(layer)
+    }
+
+    /// The network namespace of a RUN: the host's, an empty one, or a new one on the
+    /// bridge (kept alive by the returned guard).
+    fn resolve_network(&mut self, requested: Network) -> Result<(NetworkMode, Option<BridgeNet>)> {
+        match (requested, self.default_network) {
+            (Network::None, _) => Ok((NetworkMode::None, None)),
+            (Network::Host, _) | (Network::Default, DefaultNetwork::Host) => {
+                Ok((NetworkMode::Host, None))
+            }
+            (Network::Default, DefaultNetwork::Bridge) => {
+                if !net::available() {
+                    if !self.network_warned {
+                        self.network_warned = true;
+                        eprintln!(
+                            "warning: bridge networking needs `ip` and iptables (or nft): \
+                             RUN steps use the host network (see --network)"
+                        );
+                    }
+                    return Ok((NetworkMode::Host, None));
+                }
+                let bridge = BridgeNet::setup()
+                    .context("bridge networking setup failed (--network=host bypasses it)")?;
+                Ok((NetworkMode::Netns(bridge.netns_path()), Some(bridge)))
+            }
+        }
     }
 
     fn resolve_from(&self, reference: &str) -> Result<PathBuf> {

@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{bail, Result};
 use rbuild_image::{layout::NewLayer, store::BlobStore};
@@ -14,6 +17,16 @@ pub struct MountSpec {
     pub options: Vec<String>,
 }
 
+/// Network of a RUN container.
+pub enum NetworkMode {
+    /// Share the host's network namespace.
+    Host,
+    /// A new, empty namespace (loopback only).
+    None,
+    /// Join an existing namespace (see [`crate::net::BridgeNet`]).
+    Netns(PathBuf),
+}
+
 pub struct RunSpec {
     pub args: Vec<String>,
     pub env: Vec<String>,
@@ -21,8 +34,9 @@ pub struct RunSpec {
     /// (uid, gid) to run as; `None` keeps root.
     pub user: Option<(u32, u32)>,
     pub mounts: Vec<MountSpec>,
-    /// Run in a fresh, empty network namespace instead of sharing the host's.
-    pub network_none: bool,
+    pub network: NetworkMode,
+    /// resolv.conf to bind into the container; the host's `/etc/resolv.conf` when `None`.
+    pub resolv_conf: Option<PathBuf>,
     /// All capabilities, no masked paths, all devices (`RUN --security=insecure`).
     pub insecure: bool,
 }

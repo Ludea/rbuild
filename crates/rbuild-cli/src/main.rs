@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use rbuild_build::{build, parse_size, BuildOptions, Cache, SecretSource};
+use rbuild_build::{build, parse_size, BuildOptions, Cache, DefaultNetwork, SecretSource};
 
 /// Build OCI images from Dockerfiles, without Docker.
 /// Builds require root (overlayfs + libcontainer).
@@ -87,6 +87,9 @@ struct BuildArgs {
     /// Scratch directory, removed after the build
     #[arg(long, default_value = "/var/lib/rbuild")]
     work: PathBuf,
+    /// Network of RUN steps: `bridge` (private network with NAT) or `host`
+    #[arg(long, default_value = "bridge", value_parser = parse_network)]
+    network: DefaultNetwork,
     /// Directory of the layer cache (default: ~/.cache/rbuild)
     #[arg(long)]
     cache_dir: Option<PathBuf>,
@@ -102,6 +105,14 @@ fn parse_key_value(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
+}
+
+fn parse_network(s: &str) -> Result<DefaultNetwork, String> {
+    match s {
+        "bridge" => Ok(DefaultNetwork::Bridge),
+        "host" => Ok(DefaultNetwork::Host),
+        other => Err(format!("unknown network {other:?}: use bridge or host")),
+    }
 }
 
 fn parse_secret(s: &str) -> Result<(String, SecretSource), String> {
@@ -233,6 +244,7 @@ async fn build_command(args: BuildArgs) -> Result<()> {
         secrets: args.secret.into_iter().collect(),
         ssh_sock: resolve_ssh(args.ssh.as_deref())?,
         allow_insecure,
+        network: args.network,
     };
     let digest = build(&dockerfile, &options, &args.out, &args.tag).await?;
     println!("wrote {} ({digest})", args.out.display());
