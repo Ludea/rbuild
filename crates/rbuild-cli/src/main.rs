@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -13,16 +14,16 @@ use rbuild_image::push::{credentials_from_docker_config, push, registry_of, Cred
 /// Build OCI images from Dockerfiles, without Docker.
 /// Builds require root (overlayfs + libcontainer).
 #[derive(Parser)]
-#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+#[command(name = "rbuild", version)]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Command>,
-    #[command(flatten)]
-    build: BuildArgs,
+    command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Build an image from a Dockerfile (the default: `rbuild .` is `rbuild build .`)
+    Build(BuildArgs),
     /// Push an image built by rbuild to a registry
     Push {
         /// OCI layout directory written by `rbuild --out`
@@ -289,23 +290,99 @@ async fn build_command(args: BuildArgs) -> Result<()> {
     Ok(())
 }
 
+/// `rbuild . --out x` means `rbuild build . --out x`: when the first argument is
+/// not a subcommand (or a help/version flag), `build` is inserted. Doing it here
+/// keeps the parsing unambiguous (a positional context next to subcommands is not).
+fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
+    const KNOWN: [&str; 7] = ["build", "push", "cache", "help", "-h", "--help", "-V"];
+    let known = args
+        .get(1)
+        .and_then(|a| a.to_str())
+        .is_some_and(|first| KNOWN.contains(&first) || first == "--version");
+    if !known {
+        args.insert(1.min(args.len()), OsString::from("build"));
+    }
+    args
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(with_default_command(std::env::args_os().collect()));
     match cli.command {
-        Some(Command::Push {
+        Command::Push {
             layout,
             reference,
             tag,
             username,
             password_stdin,
-        }) => {
+        } => {
             let credentials = registry_credentials(&reference, username, password_stdin)?;
             let digest = push(&layout, &reference, tag.as_deref(), credentials.as_ref()).await?;
             println!("pushed {reference} ({digest})");
             Ok(())
         }
-        Some(Command::Cache { action }) => cache_command(action),
-        None => build_command(cli.build).await,
+        Command::Cache { action } => cache_command(action),
+        Command::Build(args) => build_command(args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> Vec<String> {
+        with_default_command(args.iter().map(OsString::from).collect())
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn build_is_the_default_command() {
+        assert_eq!(
+            run(&["rbuild", ".", "--out", "x"]),
+            ["rbuild", "build", ".", "--out", "x"]
+        );
+        assert_eq!(
+            run(&["rbuild", "--out", "x"]),
+            ["rbuild", "build", "--out", "x"]
+        );
+        assert_eq!(run(&["rbuild"]), ["rbuild", "build"]);
+    }
+
+    #[test]
+    fn explicit_subcommands_and_flags_are_kept() {
+        for first in [
+            "build",
+            "push",
+            "cache",
+            "help",
+            "-h",
+            "--help",
+            "-V",
+            "--version",
+        ] {
+            assert_eq!(run(&["rbuild", first, "a"]), ["rbuild", first, "a"]);
+        }
+    }
+
+    #[test]
+    fn the_cli_definition_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn push_is_parsed_as_a_subcommand() {
+        let cli = Cli::try_parse_from(with_default_command(
+            ["rbuild", "push", "./out", "localhost:5000/app:1"]
+                .map(OsString::from)
+                .into(),
+        ))
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Push { ref reference, .. } if reference == "localhost:5000/app:1"
+        ));
     }
 }

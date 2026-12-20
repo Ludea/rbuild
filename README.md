@@ -5,7 +5,7 @@ parser and build engine, containers run by [youki](https://github.com/containers
 `libcontainer`, images read and written as OCI layouts.
 
 ```sh
-sudo rbuild . --out ./image --tag app:1.0          # build ./Dockerfile
+sudo rbuild build . --out ./image --tag app:1.0    # build ./Dockerfile (`build` can be omitted)
 rbuild push ./image ghcr.io/me/app:1.0            # push it
 rbuild cache prune --older-than 7d --max-size 10G  # clean the cache
 ```
@@ -21,7 +21,7 @@ rbuild cache prune --older-than 7d --max-size 10G  # clean the cache
 
 ## Commands
 
-### `rbuild [CONTEXT] --out DIR [options]`
+### `rbuild build [CONTEXT] --out DIR [options]`
 
 | Option | Meaning |
 | --- | --- |
