@@ -70,11 +70,12 @@ pub fn classify_from(reference: &str, names: &[Option<String>], current: usize) 
     }
 }
 
-/// Stages and images an instruction reads from: `COPY/ADD --from` and
+/// Stages and images an instruction reads from: `COPY --from` and
 /// `RUN --mount=from=` (raw values, not expanded).
 pub fn source_refs(inst: &Instruction) -> Vec<String> {
     match &inst.kind {
-        InstructionKind::Copy(args) | InstructionKind::Add(args) => args
+        // ADD has no --from: its flags are rejected when the instruction runs.
+        InstructionKind::Copy(args) => args
             .flags
             .iter()
             .filter(|f| f.name == "from")

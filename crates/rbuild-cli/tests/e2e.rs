@@ -8,7 +8,7 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -306,10 +306,9 @@ fn errors_are_reported() {
 #[test]
 #[ignore = "needs a registry (RBUILD_TEST_REGISTRY)"]
 fn push_then_pull_round_trip() {
-    let Ok(registry) = std::env::var("RBUILD_TEST_REGISTRY") else {
-        eprintln!("skipped: RBUILD_TEST_REGISTRY is not set");
-        return;
-    };
+    // Asked for explicitly (`--ignored`): a missing prerequisite is a failure, not a pass.
+    let registry = std::env::var("RBUILD_TEST_REGISTRY")
+        .expect("RBUILD_TEST_REGISTRY must name a registry, e.g. localhost:5000");
     let root = scratch("push");
     let ctx = root.join("ctx");
     write(&ctx.join("hello.txt"), "pushed content\n");
@@ -393,10 +392,11 @@ fn git_add_clones_a_repository() {
 #[ignore = "needs root, overlayfs, cgroups and network access"]
 fn privileged_run_steps() {
     let uid = Command::new("id").arg("-u").output().unwrap();
-    if String::from_utf8_lossy(&uid.stdout).trim() != "0" {
-        eprintln!("skipped: not running as root");
-        return;
-    }
+    assert_eq!(
+        String::from_utf8_lossy(&uid.stdout).trim(),
+        "0",
+        "this test needs root: run it with sudo"
+    );
 
     let root = scratch("run");
     let ctx = root.join("ctx");
@@ -500,6 +500,425 @@ EOF
     assert_eq!(first[0], third[0]);
     assert_ne!(first[1], third[1]);
     assert_ne!(first.last(), third.last());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Run `rbuild` with arbitrary arguments.
+fn rbuild_raw(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rbuild"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn metadata_instructions_end_up_in_the_config() {
+    let root = scratch("metadata");
+    let ctx = root.join("ctx");
+    write(
+        &ctx.join("Dockerfile"),
+        r##"FROM scratch
+SHELL ["/bin/bash", "-c"]
+MAINTAINER Test Author
+ENV A=1
+ONBUILD RUN echo trigger
+ONBUILD COPY x /y
+STOPSIGNAL SIGINT
+VOLUME ["/data", "/logs"]
+EXPOSE 80/udp 443
+HEALTHCHECK --interval=30s --timeout=5s --start-period=1m --retries=3 CMD curl -f http://localhost/
+ENTRYPOINT ["/bin/app"]
+CMD ["--help"]
+"##,
+    );
+
+    expect_success(&rbuild(&ctx, &root, "out", &[]));
+    let image = load(&root.join("out"));
+    assert_eq!(image.layers.len(), 0);
+    assert_eq!(image.config["author"], "Test Author");
+
+    let cfg = &image.config["config"];
+    assert_eq!(cfg["Shell"], serde_json::json!(["/bin/bash", "-c"]));
+    assert_eq!(
+        cfg["OnBuild"],
+        serde_json::json!(["RUN echo trigger", "COPY x /y"])
+    );
+    assert_eq!(cfg["StopSignal"], "SIGINT");
+    assert!(cfg["Volumes"]["/data"].is_object() && cfg["Volumes"]["/logs"].is_object());
+    assert!(cfg["ExposedPorts"]["80/udp"].is_object());
+    assert!(cfg["ExposedPorts"]["443/tcp"].is_object());
+    assert_eq!(cfg["Entrypoint"], serde_json::json!(["/bin/app"]));
+    assert_eq!(cfg["Cmd"], serde_json::json!(["--help"]));
+
+    let health = &cfg["Healthcheck"];
+    assert_eq!(
+        health["Test"],
+        serde_json::json!(["CMD-SHELL", "curl -f http://localhost/"])
+    );
+    assert_eq!(health["Interval"], 30_000_000_000u64);
+    assert_eq!(health["Timeout"], 5_000_000_000u64);
+    assert_eq!(health["StartPeriod"], 60_000_000_000u64);
+    assert_eq!(health["Retries"], 3);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn entrypoint_resets_an_inherited_cmd() {
+    let root = scratch("entrypoint");
+    let ctx = root.join("ctx");
+    write(
+        &ctx.join("Dockerfile"),
+        "FROM scratch AS base\nCMD [\"inherited\"]\nFROM base\nENTRYPOINT [\"/e\"]\n",
+    );
+    expect_success(&rbuild(&ctx, &root, "out", &[]));
+    let cfg = load(&root.join("out")).config["config"].clone();
+    assert_eq!(cfg["Entrypoint"], serde_json::json!(["/e"]));
+    assert!(
+        cfg["Cmd"].is_null(),
+        "ENTRYPOINT should reset the inherited CMD: {cfg}"
+    );
+
+    // A CMD set in the same stage is kept.
+    write(
+        &ctx.join("Dockerfile"),
+        "FROM scratch AS base\nCMD [\"inherited\"]\nFROM base\nCMD [\"mine\"]\nENTRYPOINT [\"/e\"]\n",
+    );
+    expect_success(&rbuild(&ctx, &root, "out2", &[]));
+    let cfg = load(&root.join("out2")).config["config"].clone();
+    assert_eq!(cfg["Cmd"], serde_json::json!(["mine"]));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn platform_arguments_follow_the_target() {
+    let root = scratch("platform");
+    let ctx = root.join("ctx");
+    write(
+        &ctx.join("Dockerfile"),
+        r##"FROM scratch
+ARG TARGETPLATFORM
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG BUILDPLATFORM
+LABEL tp=$TARGETPLATFORM ta=$TARGETARCH tv=$TARGETVARIANT bp=$BUILDPLATFORM
+"##,
+    );
+
+    expect_success(&rbuild(
+        &ctx,
+        &root,
+        "out",
+        &["--platform", "linux/arm64/v8"],
+    ));
+    let image = load(&root.join("out"));
+    assert_eq!(image.config["architecture"], "arm64");
+    assert_eq!(image.config["os"], "linux");
+    let labels = &image.config["config"]["Labels"];
+    assert_eq!(labels["tp"], "linux/arm64/v8");
+    assert_eq!(labels["ta"], "arm64");
+    assert_eq!(labels["tv"], "v8");
+    assert!(labels["bp"].as_str().unwrap().starts_with("linux/"));
+
+    // Without --platform the target is the build platform.
+    expect_success(&rbuild(&ctx, &root, "out2", &[]));
+    let default_image = load(&root.join("out2"));
+    let labels = &default_image.config["config"]["Labels"];
+    assert_eq!(labels["tp"], labels["bp"]);
+
+    let output = rbuild(&ctx, &root, "out3", &["--platform", "nonsense"]);
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("invalid platform"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cache_commands_report_and_prune() {
+    let root = scratch("cachecmd");
+    let ctx = root.join("ctx");
+    write(&ctx.join("hello.txt"), "hi\n");
+    write(
+        &ctx.join("Dockerfile"),
+        "FROM scratch\nWORKDIR /a/b\nCOPY hello.txt /a/b/\n",
+    );
+    let cache = root.join("cache");
+    let cache = cache.to_str().unwrap();
+
+    let cache_cmd = |args: &[&str]| -> String {
+        let mut full = vec!["cache"];
+        full.extend_from_slice(args);
+        full.extend(["--cache-dir", cache]);
+        let output = rbuild_raw(&full);
+        expect_success(&output);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    expect_success(&rbuild(&ctx, &root, "out", &[]));
+    let size = cache_cmd(&["size"]);
+    assert!(
+        size.starts_with("1 entries, "),
+        "unexpected size output: {size}"
+    );
+    assert!(!size.contains(", 0 bytes"));
+
+    assert!(cache_cmd(&["prune", "--older-than", "1d"]).starts_with("removed 0 entries"));
+    assert!(cache_cmd(&["prune", "--max-size", "1"]).starts_with("removed 1 entries"));
+    assert_eq!(cache_cmd(&["size"]).trim(), "0 entries, 0 bytes");
+
+    expect_success(&rbuild(&ctx, &root, "out2", &[]));
+    assert!(cache_cmd(&["size"]).starts_with("1 entries, "));
+    assert!(cache_cmd(&["prune", "--all"]).starts_with("removed 1 entries"));
+    assert_eq!(cache_cmd(&["size"]).trim(), "0 entries, 0 bytes");
+
+    let bad = rbuild_raw(&[
+        "cache",
+        "prune",
+        "--older-than",
+        "soon",
+        "--cache-dir",
+        cache,
+    ]);
+    assert!(!bad.status.success());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn invalid_flags_are_rejected() {
+    let root = scratch("flags");
+    let ctx = root.join("ctx");
+    let cases = [
+        ("RUN --security=insecure true", "--allow security.insecure"),
+        ("RUN --bogus x", "unknown RUN flag"),
+        ("RUN --network=weird true", "unknown --network value"),
+        (
+            "RUN --mount=type=weird,target=/x true",
+            "unknown mount type",
+        ),
+        ("COPY --bogus a b", "unknown COPY flag"),
+        ("ADD --from=x a b", "unknown ADD flag"),
+        ("COPY --chmod=u+q a b", "invalid --chmod"),
+    ];
+    for (instruction, expected) in cases {
+        write(
+            &ctx.join("Dockerfile"),
+            format!("FROM scratch\n{instruction}\n"),
+        );
+        let output = rbuild(&ctx, &root, "out", &[]);
+        assert!(!output.status.success(), "{instruction} should fail");
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains(expected),
+            "{instruction}: expected {expected:?} in\n{stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// ADD from an http(s) URL, with and without a checksum. Needs network access.
+#[test]
+#[ignore = "needs network access"]
+fn add_downloads_urls_and_checks_the_checksum() {
+    let root = scratch("url");
+    let ctx = root.join("ctx");
+    let url = "https://raw.githubusercontent.com/octocat/Hello-World/master/README";
+    write(
+        &ctx.join("Dockerfile"),
+        format!("FROM scratch\nADD {url} /README\n"),
+    );
+
+    expect_success(&rbuild(&ctx, &root, "out", &[]));
+    let rootfs = root.join("rootfs");
+    extract(&load(&root.join("out")), &rootfs);
+    let downloaded = rootfs.join("README");
+    assert!(fs::metadata(&downloaded).unwrap().len() > 0);
+    assert_eq!(
+        mode(&downloaded),
+        0o600,
+        "downloaded files are 0600 like in Docker"
+    );
+
+    let sum = Command::new("sha256sum").arg(&downloaded).output().unwrap();
+    let hex = String::from_utf8_lossy(&sum.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+
+    write(
+        &ctx.join("Dockerfile"),
+        format!("FROM scratch\nADD --checksum=sha256:{hex} {url} /README\n"),
+    );
+    expect_success(&rbuild(&ctx, &root, "out2", &[]));
+
+    write(
+        &ctx.join("Dockerfile"),
+        format!(
+            "FROM scratch\nADD --checksum=sha256:{} {url} /README\n",
+            "0".repeat(64)
+        ),
+    );
+    let output = rbuild(&ctx, &root, "out3", &[]);
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("checksum mismatch"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Stage chaining, ONBUILD triggers, USER, ARG/ENV, ownership, insecure RUN and
+/// shebang heredocs, on a real image. Needs root and network access.
+#[test]
+#[ignore = "needs root, overlayfs, cgroups and network access"]
+fn privileged_stages_users_and_ownership() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&uid.stdout).trim(),
+        "0",
+        "this test needs root: run it with sudo"
+    );
+
+    let root = scratch("stages-run");
+    let ctx = root.join("ctx");
+    write(&ctx.join("hello.txt"), "owned\n");
+    write(
+        &ctx.join("Dockerfile"),
+        r##"FROM public.ecr.aws/docker/library/alpine:3.20 AS base
+ONBUILD RUN echo triggered > /trigger
+RUN echo base > /base
+
+FROM base AS child
+RUN cat /base > /seen-base
+USER nobody
+RUN id -u > /tmp/uid && id -g > /tmp/gid
+USER root
+ARG GREETING=hi
+ENV FIXED=1
+RUN echo "$GREETING $FIXED" > /vars
+RUN --security=insecure grep CapEff /proc/self/status > /caps
+RUN <<SCRIPT
+#!/bin/sh
+echo shebang > /she
+SCRIPT
+COPY --chown=nobody hello.txt /owned.txt
+COPY --chown=1000:2000 hello.txt /owned2.txt
+"##,
+    );
+
+    let args = ["--allow", "security.insecure"];
+    expect_success(&rbuild(&ctx, &root, "out", &args));
+    let image = load(&root.join("out"));
+
+    // alpine + base RUN, then the trigger and seven more steps in the child.
+    assert_eq!(
+        image.layers.len(),
+        10,
+        "unexpected layers: {:?}",
+        layer_digests(&image)
+    );
+    let cfg = &image.config["config"];
+    assert!(
+        cfg["OnBuild"].is_null(),
+        "triggers must be consumed by the child: {cfg}"
+    );
+    assert_eq!(cfg["User"], "root");
+    let env = cfg["Env"].as_array().unwrap();
+    assert!(env.contains(&Value::from("FIXED=1")));
+    assert!(
+        !env.iter()
+            .any(|e| e.as_str().unwrap().starts_with("GREETING=")),
+        "ARG leaked into ENV"
+    );
+
+    let rootfs = root.join("rootfs");
+    extract(&image, &rootfs);
+    let read = |path: &str| fs::read_to_string(rootfs.join(path)).unwrap();
+    assert_eq!(read("base"), "base\n");
+    assert_eq!(read("trigger"), "triggered\n");
+    assert_eq!(
+        read("seen-base"),
+        "base\n",
+        "the second stage must start from the first one's filesystem"
+    );
+    assert_eq!(read("tmp/uid"), "65534\n");
+    assert_eq!(read("tmp/gid"), "65534\n");
+    assert_eq!(read("vars"), "hi 1\n");
+    assert!(
+        read("caps").contains("000001ffffffffff"),
+        "insecure RUN should have every capability: {}",
+        read("caps")
+    );
+    assert_eq!(read("she"), "shebang\n");
+
+    let owner = |path: &str| {
+        let meta = fs::metadata(rootfs.join(path)).unwrap();
+        (meta.uid(), meta.gid())
+    };
+    assert_eq!(owner("owned.txt"), (65534, 65534));
+    assert_eq!(owner("owned2.txt"), (1000, 2000));
+    assert_eq!(
+        owner("tmp/uid"),
+        (65534, 65534),
+        "files made by a USER step belong to that user"
+    );
+
+    // --build-arg reaches RUN, and the earlier layers come from the cache.
+    let mut args = args.to_vec();
+    args.extend(["--build-arg", "GREETING=yo"]);
+    expect_success(&rbuild(&ctx, &root, "out2", &args));
+    let second = load(&root.join("out2"));
+    let rootfs2 = root.join("rootfs2");
+    extract(&second, &rootfs2);
+    assert_eq!(fs::read_to_string(rootfs2.join("vars")).unwrap(), "yo 1\n");
+    let (first, again) = (layer_digests(&image), layer_digests(&second));
+    assert_eq!(
+        first[..5],
+        again[..5],
+        "layers before the ARG is used must be reused"
+    );
+    assert_ne!(first[5], again[5]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// `FROM --platform` for another architecture and `COPY --from=<image>`.
+/// Needs root (the arm64 root filesystem is unpacked with its ownership) and network.
+#[test]
+#[ignore = "needs root and network access"]
+fn privileged_foreign_platform_and_external_copy() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&uid.stdout).trim(),
+        "0",
+        "this test needs root: run it with sudo"
+    );
+
+    let root = scratch("foreign");
+    let ctx = root.join("ctx");
+    let alpine = "public.ecr.aws/docker/library/alpine:3.20";
+    write(
+        &ctx.join("Dockerfile"),
+        format!("FROM --platform=linux/arm64 {alpine}\nCOPY --from={alpine} /etc/alpine-release /host-release\n"),
+    );
+
+    expect_success(&rbuild(&ctx, &root, "out", &[]));
+    let image = load(&root.join("out"));
+    assert_eq!(
+        image.config["architecture"], "arm64",
+        "the base image must be the arm64 one"
+    );
+    let rootfs = root.join("rootfs");
+    extract(&image, &rootfs);
+    assert!(fs::read_to_string(rootfs.join("host-release"))
+        .unwrap()
+        .starts_with("3.20"));
+    assert!(rootfs.join("bin/busybox").exists());
 
     let _ = fs::remove_dir_all(&root);
 }
