@@ -9,7 +9,7 @@ use oci_client::{
 };
 use tokio::io::AsyncWriteExt;
 
-use crate::{layout::sha256_file, store::BlobStore};
+use crate::{layout::sha256_file, retry::retry, store::BlobStore};
 
 /// A layer blob exactly as stored in the registry (compressed), kept in a
 /// [`BlobStore`].
@@ -131,14 +131,24 @@ pub async fn pull(reference: &str, platform: &Platform, store: &BlobStore) -> Re
         Some(c) => RegistryAuth::Basic(c.username, c.password),
         None => RegistryAuth::Anonymous,
     };
-    client
-        .auth(&reference, &auth, RegistryOperation::Pull)
-        .await
-        .with_context(|| format!("registry authentication failed for {reference}"))?;
-    let (manifest, _digest, config_json) = client
-        .pull_manifest_and_config(&reference, &auth)
-        .await
-        .with_context(|| format!("cannot pull the manifest of {reference} for {platform}"))?;
+    // Registries answer "rate exceeded" under load: every request is retried.
+    retry(|| async {
+        client
+            .auth(&reference, &auth, RegistryOperation::Pull)
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .with_context(|| format!("registry authentication failed for {reference}"))?;
+    let (manifest, _digest, config_json) = retry(|| async {
+        client
+            .pull_manifest_and_config(&reference, &auth)
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .with_context(|| format!("cannot pull the manifest of {reference} for {platform}"))?;
 
     let mut layers = Vec::new();
     for descriptor in &manifest.layers {
@@ -154,13 +164,18 @@ pub async fn pull(reference: &str, platform: &Platform, store: &BlobStore) -> Re
             store.touch(hex);
         } else {
             let tmp = store.temp();
-            let mut file = tokio::fs::File::create(tmp.path()).await?;
-            client
-                .pull_blob(&reference, descriptor, &mut file)
-                .await
-                .with_context(|| format!("cannot pull layer {hex}"))?;
-            file.flush().await?;
-            drop(file);
+            retry(|| async {
+                // Each attempt starts from an empty file.
+                let mut file = tokio::fs::File::create(tmp.path()).await?;
+                client
+                    .pull_blob(&reference, descriptor, &mut file)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                file.flush().await?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .with_context(|| format!("cannot pull layer {hex}"))?;
 
             let actual = sha256_file(tmp.path())?;
             if actual != hex {

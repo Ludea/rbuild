@@ -17,7 +17,7 @@ use oci_client::{
 use serde_json::Value;
 use tokio_util::io::ReaderStream;
 
-use crate::pull::protocol_for;
+use crate::{pull::protocol_for, retry::retry};
 
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
@@ -88,10 +88,15 @@ pub async fn push(
         protocol: protocol_for(reference.registry()),
         ..Default::default()
     });
-    client
-        .auth(&reference, &auth, RegistryOperation::Push)
-        .await
-        .with_context(|| format!("authentication to {} failed", reference.registry()))?;
+    retry(|| async {
+        client
+            .auth(&reference, &auth, RegistryOperation::Push)
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .with_context(|| format!("authentication to {} failed", reference.registry()))?;
 
     // Layers first, then the config, then the manifest that refers to them.
     let mut blobs: Vec<&str> = manifest["layers"]
@@ -111,25 +116,34 @@ pub async fn push(
         let size = fs::metadata(&path)
             .with_context(|| format!("layer {digest} is missing from the layout"))?
             .len();
-        let file = tokio::fs::File::open(&path).await?;
-        let stream = ReaderStream::new(file).map(|chunk| {
-            chunk.map_err(|e| OciDistributionError::GenericError(Some(e.to_string())))
-        });
-        client
-            .push_blob_stream(&reference, stream, digest, Some(size))
-            .await
-            .with_context(|| format!("cannot push {digest}"))?;
+        retry(|| async {
+            // Each attempt streams the file again from the start.
+            let file = tokio::fs::File::open(&path).await?;
+            let stream = ReaderStream::new(file).map(|chunk| {
+                chunk.map_err(|e| OciDistributionError::GenericError(Some(e.to_string())))
+            });
+            client
+                .push_blob_stream(&reference, stream, digest, Some(size))
+                .await
+                .map(|_| ())
+                .map_err(anyhow::Error::from)
+        })
+        .await
+        .with_context(|| format!("cannot push {digest}"))?;
     }
 
     let media_type = manifest["mediaType"].as_str().unwrap_or(OCI_MANIFEST);
-    client
-        .push_manifest_raw(
-            &reference,
-            manifest_bytes,
-            http::HeaderValue::from_str(media_type).context("invalid manifest media type")?,
-        )
-        .await
-        .context("cannot push the manifest")?;
+    let content_type =
+        http::HeaderValue::from_str(media_type).context("invalid manifest media type")?;
+    retry(|| async {
+        client
+            .push_manifest_raw(&reference, manifest_bytes.clone(), content_type.clone())
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .context("cannot push the manifest")?;
     Ok(manifest_digest)
 }
 
