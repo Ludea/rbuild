@@ -1,13 +1,13 @@
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::PermissionsExt,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use rbuild_image::layout::{sha256_file, sha256_hex};
-use walkdir::WalkDir;
+use walkdir::{os::unix::MetadataExt as _, WalkDir};
 
 /// Collapse `.`, `..` and repeated slashes; the result is always absolute.
 pub fn normalize_posix(path: &str) -> String {
@@ -182,7 +182,9 @@ pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
         let file_type = entry.file_type();
         if file_type.is_dir() {
             fs::create_dir_all(&target)?;
-            fs::set_permissions(&target, entry.metadata()?.permissions())?;
+            // walkdir has its own `Permissions` type, so rebuild the std one.
+            let mode = entry.metadata()?.mode();
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
         } else if file_type.is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(entry.path())?, &target)?;
         } else if file_type.is_file() {
