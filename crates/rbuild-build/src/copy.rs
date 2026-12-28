@@ -19,7 +19,7 @@ use rbuild_image::{
     layout::{finish_layer, sha256_file, sha256_hex, sha512_file, NewLayer},
     store::BlobStore,
 };
-use walkdir::WalkDir;
+use walkdir::{os::unix::MetadataExt as _, WalkDir};
 
 use crate::{
     git::{self, GitSource},
@@ -429,11 +429,18 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn emit_file(&mut self, rel: &str, src: &Path, meta: &fs::Metadata) -> Result<()> {
-        let mode = self.mode_for(mode_of(meta), false);
+    fn emit_file(
+        &mut self,
+        rel: &str,
+        src: &Path,
+        source_mode: u32,
+        mtime: u64,
+        size: u64,
+    ) -> Result<()> {
+        let mode = self.mode_for(source_mode, false);
         let digest = sha256_file(src)?;
         self.note("file", rel, mode, &digest);
-        let mut h = self.header(tar::EntryType::Regular, mode, mtime_of(meta), meta.len());
+        let mut h = self.header(tar::EntryType::Regular, mode, mtime, size);
         let file = fs::File::open(src).with_context(|| format!("cannot read {}", src.display()))?;
         self.tar.append_data(&mut h, rel, file)?;
         Ok(())
@@ -450,10 +457,10 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn emit_symlink(&mut self, rel: &str, src: &Path, meta: &fs::Metadata) -> Result<()> {
+    fn emit_symlink(&mut self, rel: &str, src: &Path, mtime: u64) -> Result<()> {
         let target = fs::read_link(src)?;
         self.note("link", rel, 0o777, &target.to_string_lossy());
-        let mut h = self.header(tar::EntryType::Symlink, 0o777, mtime_of(meta), 0);
+        let mut h = self.header(tar::EntryType::Symlink, 0o777, mtime, 0);
         self.tar.append_link(&mut h, rel, target)?;
         Ok(())
     }
@@ -570,16 +577,19 @@ fn emit_tree(
         }
 
         let target = join_rel(base, &rel_str(&inner));
+        // walkdir has its own `Metadata` type, so only plain values are passed on.
         let entry_meta = entry.metadata()?;
+        let source_mode = entry_meta.mode() & 0o7777;
+        let mtime = entry_meta.mtime().max(0) as u64;
         em.ensure_parents(&target)?;
         let file_type = entry.file_type();
         if file_type.is_dir() {
-            let mode = em.mode_for(mode_of(&entry_meta), true);
-            em.emit_dir(&target, mode, mtime_of(&entry_meta))?;
+            let mode = em.mode_for(source_mode, true);
+            em.emit_dir(&target, mode, mtime)?;
         } else if file_type.is_symlink() {
-            em.emit_symlink(&target, entry.path(), &entry_meta)?;
+            em.emit_symlink(&target, entry.path(), mtime)?;
         } else if file_type.is_file() {
-            em.emit_file(&target, entry.path(), &entry_meta)?;
+            em.emit_file(&target, entry.path(), source_mode, mtime, entry_meta.len())?;
         }
     }
     Ok(())
@@ -735,9 +745,9 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
                     };
                     em.ensure_parents(&target)?;
                     if meta.file_type().is_symlink() {
-                        em.emit_symlink(&target, &full, meta)?;
+                        em.emit_symlink(&target, &full, mtime_of(meta))?;
                     } else if meta.is_file() {
-                        em.emit_file(&target, &full, meta)?;
+                        em.emit_file(&target, &full, mode_of(meta), mtime_of(meta), meta.len())?;
                     } else {
                         bail!("unsupported file type: {}", rel_src.display());
                     }
