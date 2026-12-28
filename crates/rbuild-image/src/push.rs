@@ -33,7 +33,8 @@ pub fn registry_of(reference: &str) -> Result<String> {
     Ok(reference.registry().to_owned())
 }
 
-fn blob_path(layout: &Path, digest: &str) -> Result<PathBuf> {
+/// Path of a blob inside an OCI layout.
+pub fn blob_path(layout: &Path, digest: &str) -> Result<PathBuf> {
     let hex = digest
         .strip_prefix("sha256:")
         .with_context(|| format!("unsupported digest {digest:?}"))?;
@@ -44,7 +45,7 @@ fn blob_path(layout: &Path, digest: &str) -> Result<PathBuf> {
 }
 
 /// Digest of the manifest to push: the one named `tag`, or the only one.
-fn select_manifest(index: &Value, tag: Option<&str>) -> Result<String> {
+pub fn select_manifest(index: &Value, tag: Option<&str>) -> Result<String> {
     let manifests = index["manifests"]
         .as_array()
         .context("index.json has no manifests")?;

@@ -217,6 +217,7 @@ fn ensure_nat() -> Result<()> {
 pub struct BridgeNet {
     name: String,
     host_if: String,
+    address: String,
 }
 
 impl BridgeNet {
@@ -236,12 +237,15 @@ impl BridgeNet {
             u64::from(pid).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos ^ (u64::from(n) << 17);
 
         let id = format!("{pid:x}{n:x}");
+        let ip_address = host_address(seed);
         let net = Self {
             name: format!("rbuild-{pid}-{n}"),
             host_if: format!("vb{id}"),
+            address: ip_address,
         };
         let peer_if = format!("vp{id}");
-        let address = format!("{}/{PREFIX_LEN}", host_address(seed));
+
+        let address = format!("{}/{PREFIX_LEN}", net.address);
 
         // From here on, `net` cleans up after a failure.
         run(&ip, &["netns", "add", &net.name])?;
@@ -276,6 +280,11 @@ impl BridgeNet {
             &["-n", &net.name, "route", "add", "default", "via", GATEWAY],
         )?;
         Ok(net)
+    }
+
+    /// IPv4 address of the namespace on the bridge.
+    pub fn address(&self) -> &str {
+        &self.address
     }
 
     /// Path to join the namespace by (an `ip netns` bind mount).

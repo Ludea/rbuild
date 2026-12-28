@@ -96,16 +96,20 @@ fn load(out: &Path) -> Image {
 }
 
 /// Unpack all layers in order (whiteouts are not applied: the tests below do not delete).
+/// Owners are restored when running as root, which `tar` does not do by default.
 fn extract(image: &Image, dest: &Path) {
+    let is_root = fs::metadata("/proc/self").unwrap().uid() == 0;
     for (path, gzip) in &image.layers {
         let file = fs::File::open(path).unwrap();
         if *gzip {
             let mut tar = tar::Archive::new(GzDecoder::new(file));
             tar.set_preserve_permissions(true);
+            tar.set_preserve_ownerships(is_root);
             tar.unpack(dest).unwrap();
         } else {
             let mut tar = tar::Archive::new(file);
             tar.set_preserve_permissions(true);
+            tar.set_preserve_ownerships(is_root);
             tar.unpack(dest).unwrap();
         }
     }
@@ -808,6 +812,7 @@ echo shebang > /she
 SCRIPT
 COPY --chown=nobody hello.txt /owned.txt
 COPY --chown=1000:2000 hello.txt /owned2.txt
+RUN stat -c '%u:%g' /owned2.txt > /seen-owner && stat -c %g /etc/shadow > /shadow-group
 "##,
     );
 
@@ -815,10 +820,10 @@ COPY --chown=1000:2000 hello.txt /owned2.txt
     expect_success(&rbuild(&ctx, &root, "out", &args));
     let image = load(&root.join("out"));
 
-    // alpine + base RUN, then the trigger and seven more steps in the child.
+    // alpine + base RUN, then the trigger and eight more steps in the child.
     assert_eq!(
         image.layers.len(),
-        10,
+        11,
         "unexpected layers: {:?}",
         layer_digests(&image)
     );
@@ -855,6 +860,9 @@ COPY --chown=1000:2000 hello.txt /owned2.txt
         read("caps")
     );
     assert_eq!(read("she"), "shebang\n");
+    // Owners are visible inside later RUN steps, for COPY layers and for the base image.
+    assert_eq!(read("seen-owner"), "1000:2000\n");
+    assert_eq!(read("shadow-group"), "42\n");
 
     let owner = |path: &str| {
         let meta = fs::metadata(rootfs.join(path)).unwrap();
@@ -919,6 +927,141 @@ fn privileged_foreign_platform_and_external_copy() {
         .unwrap()
         .starts_with("3.20"));
     assert!(rootfs.join("bin/busybox").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn wait_for(what: &str, check: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if check() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// run, ps, logs, stop, start, rm on real containers. Needs root and network access.
+#[test]
+#[ignore = "needs root, overlayfs, cgroups and network access"]
+fn privileged_container_lifecycle() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&uid.stdout).trim(),
+        "0",
+        "this test needs root: run it with sudo"
+    );
+
+    let root = scratch("lifecycle");
+    let ctx = root.join("ctx");
+    write(
+        &ctx.join("Dockerfile"),
+        r##"FROM public.ecr.aws/docker/library/alpine:3.20
+ENV GREETING=hello
+WORKDIR /work
+CMD ["sh", "-c", "echo $GREETING from $(pwd); ip -4 addr show eth0 | grep -q 'inet 10.88.' && echo on-the-bridge"]
+"##,
+    );
+    expect_success(&rbuild(&ctx, &root, "out", &[]));
+    let image = root.join("out").display().to_string();
+    let runtime = root.join("runtime").display().to_string();
+
+    // `command --root <runtime> rest...`
+    let ctl = |command: &str, rest: &[&str]| -> Output {
+        let mut args = vec![command, "--root", runtime.as_str()];
+        args.extend_from_slice(rest);
+        rbuild_raw(&args)
+    };
+    let ps_all = || stdout_of(&ctl("ps", &["-a"]));
+    let count = || stdout_of(&ctl("ps", &["-a", "-q"])).lines().count();
+
+    // Foreground: the image's CMD, ENV and WORKDIR, on the bridge.
+    let output = ctl("run", &[&image]);
+    expect_success(&output);
+    assert_eq!(stdout_of(&output), "hello from /work\non-the-bridge\n");
+    assert_eq!(count(), 1);
+    assert!(ps_all().contains("Exited (0)"));
+
+    // -e overrides, --rm leaves nothing behind.
+    let output = ctl("run", &["--rm", "-e", "GREETING=salut", &image]);
+    expect_success(&output);
+    assert!(stdout_of(&output).starts_with("salut from /work\n"));
+    assert_eq!(count(), 1);
+
+    // The exit code of the container is ours.
+    let output = ctl("run", &["--rm", &image, "sh", "-c", "exit 3"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr_of(&output));
+
+    // Volumes and no network.
+    let data = root.join("data");
+    write(&data.join("in"), "from the host\n");
+    let volume = format!("{}:/data", data.display());
+    let output = ctl(
+        "run",
+        &["--rm", "--network", "none", "-v", &volume, &image, "sh", "-c",
+          "cat /data/in; echo from the container > /data/out; ip link show eth0 2>/dev/null || echo isolated"],
+    );
+    expect_success(&output);
+    assert_eq!(stdout_of(&output), "from the host\nisolated\n");
+    assert_eq!(
+        fs::read_to_string(data.join("out")).unwrap(),
+        "from the container\n"
+    );
+
+    // Detached: listed as up, logged, stopped, restarted with its files, removed.
+    let output = ctl(
+        "run",
+        &[
+            "-d",
+            "--name",
+            "sleeper",
+            &image,
+            "sh",
+            "-c",
+            "echo run >> /count; wc -l < /count; sleep 300",
+        ],
+    );
+    expect_success(&output);
+    assert_eq!(stdout_of(&output).trim().len(), 12, "run -d prints the id");
+    let ps = stdout_of(&ctl("ps", &[]));
+    assert!(
+        ps.contains("sleeper") && ps.contains("Up ") && ps.contains("10.88."),
+        "{ps}"
+    );
+    wait_for("the first log line", || {
+        stdout_of(&ctl("logs", &["sleeper"]))
+            .split_whitespace()
+            .eq(["1"])
+    });
+
+    let output = ctl("rm", &["sleeper"]);
+    assert!(!output.status.success() && stderr_of(&output).contains("is running"));
+
+    expect_success(&ctl("stop", &["-t", "1", "sleeper"]));
+    assert!(!stdout_of(&ctl("ps", &[])).contains("sleeper"));
+    assert!(ps_all().contains("Exited (137)"), "{}", ps_all());
+
+    expect_success(&ctl("start", &["sleeper"]));
+    wait_for("the restarted container's log", || {
+        stdout_of(&ctl("logs", &["sleeper"]))
+            .split_whitespace()
+            .eq(["1", "2"])
+    });
+    assert!(stdout_of(&ctl("ps", &[])).contains("sleeper"));
+
+    expect_success(&ctl("rm", &["-f", "sleeper"]));
+    assert_eq!(count(), 1);
+
+    let ids = stdout_of(&ctl("ps", &["-a", "-q"]));
+    expect_success(&ctl("rm", &[ids.trim()]));
+    assert_eq!(count(), 0);
+
+    let output = ctl("stop", &["nothing"]);
+    assert!(!output.status.success() && stderr_of(&output).contains("no such container"));
 
     let _ = fs::remove_dir_all(&root);
 }

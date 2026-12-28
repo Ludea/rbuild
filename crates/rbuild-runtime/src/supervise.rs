@@ -1,0 +1,124 @@
+//! Run a container to completion in the current process: mount its filesystem,
+//! connect its network, start it, wait, record the result and clean up.
+
+use std::fs;
+
+use anyhow::{bail, Result};
+use rbuild_build::resolve_user;
+use rbuild_exec::{
+    net::{self, BridgeNet},
+    overlay::{self, Overlay},
+    run::{forward_signals, start_in_bundle},
+    step::{MountSpec, NetworkMode, RunSpec},
+};
+
+use crate::state::{now, start_time, ContainerConfig, Network, RunState, Status, Store};
+
+/// Run the container `id`. Returns the exit code of its init process.
+pub fn supervise(store: &Store, id: &str) -> Result<i32> {
+    let config = store.load(id)?.config;
+    let pid = std::process::id();
+    let mut state = RunState {
+        supervisor: start_time(pid).map(|start| (pid, start)),
+        ..RunState::default()
+    };
+    store.save_state(id, &state)?;
+
+    let result = run_container(store, &config, &mut state);
+
+    state.status = Status::Exited;
+    state.pid = None;
+    state.ip = None;
+    state.finished = Some(now());
+    match &result {
+        Ok(code) => state.exit_code = Some(*code),
+        Err(e) => {
+            state.exit_code = Some(125);
+            state.error = Some(format!("{e:#}"));
+        }
+    }
+    store.save_state(id, &state)?;
+    if config.auto_remove {
+        store.delete(id)?;
+    }
+    result
+}
+
+fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) -> Result<i32> {
+    let dir = store.container_dir(&config.id);
+    let lower = store.image_dir(&config.image_id).join("rootfs");
+    if !lower.is_dir() {
+        bail!("the image of this container is missing");
+    }
+    let (upper, work, bundle) = (dir.join("upper"), dir.join("work"), dir.join("bundle"));
+    let merged = bundle.join("rootfs");
+    for d in [&upper, &work, &merged] {
+        fs::create_dir_all(d)?;
+    }
+
+    // The writable layer stays in `upper`, so a stopped container can be restarted.
+    overlay::detach(&merged);
+    let mut overlay = Overlay::mount(&lower, &upper, &work, &merged)?;
+    fs::create_dir_all(merged.join(config.cwd.trim_start_matches('/')))?;
+
+    // `bridge` owns the network namespace until the container has exited.
+    let (network, bridge) = match config.network {
+        Network::Bridge if net::available() => {
+            let bridge = BridgeNet::setup()?;
+            (NetworkMode::Netns(bridge.netns_path()), Some(bridge))
+        }
+        Network::Bridge => {
+            eprintln!("warning: bridge networking is unavailable, using the host network");
+            (NetworkMode::Host, None)
+        }
+        Network::Host => (NetworkMode::Host, None),
+        Network::None => (NetworkMode::None, None),
+    };
+    let resolv_conf = match bridge {
+        Some(_) => Some(net::container_resolv_conf(&dir)?),
+        None => None,
+    };
+
+    let user = match config.user.as_str() {
+        "" => None,
+        user => Some(resolve_user(&merged, user)?),
+    };
+    let mounts = config
+        .volumes
+        .iter()
+        .map(|v| MountSpec {
+            source: v.source.to_string_lossy().into_owned(),
+            target: v.target.clone(),
+            kind: "bind".to_owned(),
+            options: vec![
+                "rbind".to_owned(),
+                if v.readonly { "ro" } else { "rw" }.to_owned(),
+            ],
+        })
+        .collect();
+    let spec = RunSpec {
+        args: config.args.clone(),
+        env: config.env.clone(),
+        cwd: config.cwd.clone(),
+        user,
+        mounts,
+        network,
+        resolv_conf,
+        insecure: false,
+    };
+
+    let runtime = store.runtime_dir();
+    let _ = fs::remove_dir_all(runtime.join(&config.id));
+    forward_signals()?;
+    let running = start_in_bundle(&bundle, &runtime, &config.id, &spec)?;
+
+    state.status = Status::Running;
+    state.pid = Some(running.pid());
+    state.ip = bridge.as_ref().map(|b| b.address().to_owned());
+    state.started = Some(now());
+    store.save_state(&config.id, state)?;
+
+    let code = running.wait()?;
+    overlay.unmount()?;
+    Ok(code)
+}

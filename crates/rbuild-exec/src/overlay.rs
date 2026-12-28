@@ -41,6 +41,11 @@ impl Overlay {
     }
 }
 
+/// Detach whatever is mounted at `path`, ignoring errors (leftover of a killed process).
+pub fn detach(path: &Path) {
+    let _ = umount2(path, MntFlags::MNT_DETACH);
+}
+
 impl Drop for Overlay {
     fn drop(&mut self) {
         let _ = self.unmount();

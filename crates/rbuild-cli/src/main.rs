@@ -10,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use rbuild_build::{build, parse_size, BuildOptions, Cache, DefaultNetwork, SecretSource};
 use rbuild_image::push::{credentials_from_docker_config, push, registry_of, Credentials};
+use rbuild_runtime::{self as runtime, Container, CreateOptions, Network, Status, Store};
 
 /// Build OCI images from Dockerfiles, without Docker.
 /// Builds require root (overlayfs + libcontainer).
@@ -24,6 +25,61 @@ struct Cli {
 enum Command {
     /// Build an image from a Dockerfile (the default: `rbuild .` is `rbuild build .`)
     Build(BuildArgs),
+    /// Create and start a container from an image
+    Run(RunArgs),
+    /// List containers (running ones, or all with -a)
+    Ps {
+        #[arg(short, long)]
+        all: bool,
+        /// Print only the container ids
+        #[arg(short, long)]
+        quiet: bool,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Stop running containers (SIGTERM, then SIGKILL)
+    Stop {
+        #[arg(required = true)]
+        containers: Vec<String>,
+        /// Seconds to wait before SIGKILL
+        #[arg(short = 't', long, default_value_t = 10)]
+        time: u64,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Start stopped containers, with the files they had
+    Start {
+        #[arg(required = true)]
+        containers: Vec<String>,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Remove containers
+    Rm {
+        #[arg(required = true)]
+        containers: Vec<String>,
+        /// Kill running containers first
+        #[arg(short, long)]
+        force: bool,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Print the output of a detached container
+    Logs {
+        container: String,
+        /// Keep printing until the container stops
+        #[arg(short, long)]
+        follow: bool,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Internal: the process waiting for a detached container
+    #[command(name = "__supervise", hide = true)]
+    Supervise {
+        id: String,
+        #[command(flatten)]
+        root: RootArg,
+    },
     /// Push an image built by rbuild to a registry
     Push {
         /// OCI layout directory written by `rbuild --out`
@@ -69,6 +125,179 @@ enum CacheCommand {
         #[arg(long)]
         cache_dir: Option<PathBuf>,
     },
+}
+
+#[derive(Args)]
+struct RootArg {
+    /// Runtime directory (default: $RBUILD_ROOT, else /var/lib/rbuild-runtime)
+    #[arg(long = "root")]
+    root: Option<PathBuf>,
+}
+
+impl RootArg {
+    fn open(&self) -> Result<Store> {
+        let dir = self
+            .root
+            .clone()
+            .or_else(|| std::env::var_os("RBUILD_ROOT").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/var/lib/rbuild-runtime"));
+        Store::open(&dir)
+    }
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// OCI layout directory (`rbuild build --out`) or registry reference
+    image: String,
+    /// Command and arguments, replacing the image's CMD
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+    /// Run in the background and print the container id
+    #[arg(short, long)]
+    detach: bool,
+    #[arg(long)]
+    name: Option<String>,
+    /// Remove the container when it exits
+    #[arg(long)]
+    rm: bool,
+    /// KEY=VALUE, or KEY to pass the host's value (repeatable)
+    #[arg(short, long = "env")]
+    env: Vec<String>,
+    /// HOST_PATH:CONTAINER_PATH[:ro] (repeatable)
+    #[arg(short, long = "volume")]
+    volume: Vec<String>,
+    #[arg(short, long)]
+    workdir: Option<String>,
+    #[arg(short, long)]
+    user: Option<String>,
+    #[arg(long)]
+    entrypoint: Option<String>,
+    /// bridge (private network with NAT), host or none
+    #[arg(long, default_value = "bridge", value_parser = parse_run_network)]
+    network: Network,
+    /// Image to use when the layout holds several
+    #[arg(long)]
+    tag: Option<String>,
+    #[command(flatten)]
+    root: RootArg,
+}
+
+fn parse_run_network(s: &str) -> Result<Network, String> {
+    match s {
+        "bridge" => Ok(Network::Bridge),
+        "host" => Ok(Network::Host),
+        "none" => Ok(Network::None),
+        other => Err(format!(
+            "unknown network {other:?}: use bridge, host or none"
+        )),
+    }
+}
+
+/// The command that supervises a detached container: this binary.
+fn supervisor_command(store: &Store, id: &str) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .arg("__supervise")
+        .arg(id)
+        .arg("--root")
+        .arg(store.root());
+    Ok(command)
+}
+
+async fn run_command(args: RunArgs) -> Result<()> {
+    let store = args.root.open()?;
+    let options = CreateOptions {
+        image: args.image,
+        tag: args.tag,
+        name: args.name,
+        args: args.args,
+        entrypoint: args.entrypoint,
+        env: args.env,
+        workdir: args.workdir,
+        user: args.user,
+        volumes: args.volume,
+        network: args.network,
+        auto_remove: args.rm,
+    };
+    let id = runtime::create(&store, options).await?;
+
+    if args.detach {
+        runtime::start_detached(&store, &id, supervisor_command(&store, &id)?)?;
+        println!("{id}");
+        return Ok(());
+    }
+    // In the foreground this process supervises the container and exits like it.
+    let code = runtime::supervise(&store, &id)?;
+    std::process::exit(code)
+}
+
+fn plural(n: u64, unit: &str) -> String {
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
+    }
+}
+
+fn elapsed(since: u64, now: u64) -> String {
+    match now.saturating_sub(since) {
+        s if s < 60 => plural(s, "second"),
+        s if s < 3600 => plural(s / 60, "minute"),
+        s if s < 86_400 => plural(s / 3600, "hour"),
+        s => plural(s / 86_400, "day"),
+    }
+}
+
+fn status_text(container: &Container, now: u64) -> String {
+    let state = &container.state;
+    match state.status {
+        Status::Created => "Created".to_owned(),
+        Status::Running => format!("Up {}", elapsed(state.started.unwrap_or(now), now)),
+        Status::Exited => format!(
+            "Exited ({}) {} ago",
+            state.exit_code.map_or("?".to_owned(), |c| c.to_string()),
+            elapsed(state.finished.unwrap_or(now), now)
+        ),
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn print_containers(containers: &[Container], quiet: bool) {
+    if quiet {
+        for c in containers {
+            println!("{}", c.config.id);
+        }
+        return;
+    }
+    println!(
+        "{:<12}  {:<28}  {:<22}  {:<15}  {:<28}  {:<15}  NAMES",
+        "CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "IP"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for c in containers {
+        let command = format!("\"{}\"", truncate(&c.config.args.join(" "), 20));
+        println!(
+            "{:<12}  {:<28}  {:<22}  {:<15}  {:<28}  {:<15}  {}",
+            c.config.id,
+            truncate(&c.config.image, 28),
+            command,
+            format!("{} ago", elapsed(c.config.created, now)),
+            status_text(c, now),
+            c.state.ip.as_deref().unwrap_or(""),
+            c.config.name
+        );
+    }
 }
 
 #[derive(Args)]
@@ -294,7 +523,22 @@ async fn build_command(args: BuildArgs) -> Result<()> {
 /// not a subcommand (or a help/version flag), `build` is inserted. Doing it here
 /// keeps the parsing unambiguous (a positional context next to subcommands is not).
 fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
-    const KNOWN: [&str; 7] = ["build", "push", "cache", "help", "-h", "--help", "-V"];
+    const KNOWN: &[&str] = &[
+        "build",
+        "push",
+        "cache",
+        "run",
+        "ps",
+        "stop",
+        "start",
+        "rm",
+        "logs",
+        "__supervise",
+        "help",
+        "-h",
+        "--help",
+        "-V",
+    ];
     let known = args
         .get(1)
         .and_then(|a| a.to_str())
@@ -323,6 +567,65 @@ async fn main() -> Result<()> {
         }
         Command::Cache { action } => cache_command(action),
         Command::Build(args) => build_command(args).await,
+        Command::Run(args) => run_command(args).await,
+        Command::Ps { all, quiet, root } => {
+            let containers: Vec<Container> = root
+                .open()?
+                .list()?
+                .into_iter()
+                .filter(|c| all || c.state.status == Status::Running)
+                .collect();
+            print_containers(&containers, quiet);
+            Ok(())
+        }
+        Command::Stop {
+            containers,
+            time,
+            root,
+        } => {
+            let store = root.open()?;
+            for reference in containers {
+                let id = store.find(&reference)?.config.id;
+                runtime::stop(&store, &id, Duration::from_secs(time))?;
+                println!("{reference}");
+            }
+            Ok(())
+        }
+        Command::Start { containers, root } => {
+            let store = root.open()?;
+            for reference in containers {
+                let id = store.find(&reference)?.config.id;
+                runtime::start_detached(&store, &id, supervisor_command(&store, &id)?)?;
+                println!("{reference}");
+            }
+            Ok(())
+        }
+        Command::Rm {
+            containers,
+            force,
+            root,
+        } => {
+            let store = root.open()?;
+            for reference in containers {
+                let id = store.find(&reference)?.config.id;
+                runtime::remove(&store, &id, force)?;
+                println!("{reference}");
+            }
+            Ok(())
+        }
+        Command::Logs {
+            container,
+            follow,
+            root,
+        } => {
+            let store = root.open()?;
+            let id = store.find(&container)?.config.id;
+            runtime::logs(&store, &id, follow, &mut std::io::stdout().lock())
+        }
+        Command::Supervise { id, root } => {
+            let code = runtime::supervise(&root.open()?, &id)?;
+            std::process::exit(code)
+        }
     }
 }
 
@@ -356,10 +659,12 @@ mod tests {
             "build",
             "push",
             "cache",
+            "run",
+            "ps",
+            "stop",
+            "rm",
             "help",
             "-h",
-            "--help",
-            "-V",
             "--version",
         ] {
             assert_eq!(run(&["rbuild", first, "a"]), ["rbuild", first, "a"]);
@@ -370,6 +675,32 @@ mod tests {
     fn the_cli_definition_is_valid() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn run_keeps_the_flags_of_the_container_command() {
+        let cli = Cli::try_parse_from([
+            "rbuild", "run", "-d", "--name", "web", "./img", "sh", "-c", "ls -l",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("not a run");
+        };
+        assert!(args.detach);
+        assert_eq!(
+            (args.image.as_str(), args.name.as_deref()),
+            ("./img", Some("web"))
+        );
+        assert_eq!(args.args, ["sh", "-c", "ls -l"]);
+    }
+
+    #[test]
+    fn human_readable_status() {
+        assert_eq!(elapsed(100, 101), "1 second");
+        assert_eq!(elapsed(0, 120), "2 minutes");
+        assert_eq!(elapsed(0, 7200), "2 hours");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(truncate("ab", 4), "ab");
     }
 
     #[test]

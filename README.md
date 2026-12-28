@@ -46,6 +46,26 @@ flags, then `RBUILD_REGISTRY_USERNAME`/`RBUILD_REGISTRY_PASSWORD`, then the
 `docker login` config (`credsStore` helpers are not run). Pulling private base images
 uses the same `docker login` config. Registries on `localhost` use http.
 
+### Containers: `run`, `ps`, `stop`, `start`, `rm`, `logs`
+
+```sh
+sudo rbuild run ./image                      # foreground; exits with the container's code
+sudo rbuild run -d --name web -v ./data:/data -e PORT=80 ./image
+sudo rbuild ps -a                            # like docker ps -a
+sudo rbuild logs -f web
+sudo rbuild stop web && sudo rbuild start web
+sudo rbuild rm -f web
+```
+
+`run` takes an OCI layout directory or a registry reference, then an optional command.
+Options: `-d`, `--name`, `--rm`, `-e`, `-v HOST:CTR[:ro]`, `-w`, `-u`, `--entrypoint`,
+`--network bridge|host|none`, `--tag`. There is no daemon: each running container has one
+`rbuild` process waiting for it, and state lives in `--root` (default
+`$RBUILD_ROOT` or `/var/lib/rbuild-runtime`).
+
+Not there yet: `exec`, interactive terminals (`-it`), published ports (`-p`; reach a
+container from the host through its IP, shown by `ps`), named volumes, resource limits.
+
 ### `rbuild cache prune|size`
 
 `prune --older-than 7d --max-size 10G [--all]` removes entries unused for a while, then
@@ -91,6 +111,7 @@ step needs the filesystem, so a fully cached build unpacks nothing.
 | `rbuild-image` | registry pull/push, blob store, layer unpacking, OCI layout writer |
 | `rbuild-exec` | overlayfs + `libcontainer` execution, layer diffing, bridge network |
 | `rbuild-build` | build engine, cache, COPY/ADD, mounts, git |
+| `rbuild-runtime` | containers: run, ps, stop, start, rm, logs |
 | `rbuild-cli` | the `rbuild` binary and the end-to-end tests |
 
 ## Tests

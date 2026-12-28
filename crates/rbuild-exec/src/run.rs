@@ -1,10 +1,20 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    os::fd::OwnedFd,
+    path::Path,
+    sync::atomic::{AtomicI32, Ordering},
+};
 
 use anyhow::{bail, Context, Result};
-use libcontainer::{container::builder::ContainerBuilder, syscall::syscall::SyscallType};
+use libcontainer::{
+    container::{builder::ContainerBuilder, Container},
+    syscall::syscall::SyscallType,
+};
 use nix::{
+    errno::Errno,
     sys::{
         prctl,
+        signal::{kill, sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal},
         wait::{waitpid, WaitStatus},
     },
     unistd::Pid,
@@ -136,9 +146,92 @@ const ALL_CAPABILITIES: &[&str] = &[
     "CAP_CHECKPOINT_RESTORE",
 ];
 
-/// Run a command in `bundle` (rootfs must already be mounted at `bundle/rootfs`).
-/// Returns the exit code of the container's init process.
-pub fn run_in_bundle(bundle: &Path, state_root: &Path, id: &str, run: &RunSpec) -> Result<i32> {
+/// Signal received while waiting for a container, to be forwarded to it.
+static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn remember_signal(signal: nix::libc::c_int) {
+    PENDING_SIGNAL.store(signal, Ordering::SeqCst);
+}
+
+/// Forward SIGINT, SIGTERM and SIGHUP to the container being waited for. A second
+/// signal kills it: a container's init ignores signals it does not handle.
+pub fn forward_signals() -> Result<()> {
+    // Without SA_RESTART, `waitpid` returns EINTR when a signal arrives.
+    let action = SigAction::new(
+        SigHandler::Handler(remember_signal),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+    for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        // SAFETY: the handler only stores into an atomic.
+        unsafe { sigaction(signal, &action) }?;
+    }
+    Ok(())
+}
+
+/// Send SIGTERM (or SIGKILL) to a process; a process that is gone is not an error.
+pub fn send_signal(pid: i32, force: bool) -> Result<()> {
+    let signal = if force {
+        Signal::SIGKILL
+    } else {
+        Signal::SIGTERM
+    };
+    match kill(Pid::from_raw(pid), signal) {
+        Ok(()) | Err(Errno::ESRCH) => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("cannot signal process {pid}")),
+    }
+}
+
+/// A started container.
+pub struct Running {
+    container: Container,
+    pid: Pid,
+    // libcontainer may hand back a fd that must live as long as the container.
+    _extra_fd: Option<OwnedFd>,
+}
+
+impl Running {
+    /// Host pid of the container's init process.
+    pub fn pid(&self) -> i32 {
+        self.pid.as_raw()
+    }
+
+    /// Wait for the init process, then delete the container. Returns its exit code.
+    pub fn wait(mut self) -> Result<i32> {
+        let mut signals = 0;
+        let status = loop {
+            match waitpid(self.pid, None) {
+                Ok(status) => break status,
+                Err(Errno::EINTR) => {
+                    let pending = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
+                    if let Ok(signal) = Signal::try_from(pending) {
+                        signals += 1;
+                        let signal = if signals > 1 { Signal::SIGKILL } else { signal };
+                        let _ = kill(self.pid, signal);
+                    }
+                }
+                Err(e) => return Err(e).context("waiting for the container failed"),
+            }
+        };
+        self.container.delete(true)?;
+
+        Ok(match status {
+            WaitStatus::Exited(_, code) => code,
+            WaitStatus::Signaled(_, sig, _) => 128 + sig as i32,
+            _ => 1,
+        })
+    }
+}
+
+/// Create and start the container described by `run` in `bundle` (rootfs must
+/// already be mounted at `bundle/rootfs`). The calling process becomes the
+/// subreaper that collects its exit status: see [`Running::wait`].
+pub fn start_in_bundle(
+    bundle: &Path,
+    state_root: &Path,
+    id: &str,
+    run: &RunSpec,
+) -> Result<Running> {
     // Mount point for the resolv.conf bind mount.
     let resolv = bundle.join("rootfs/etc/resolv.conf");
     if fs::symlink_metadata(&resolv).is_err() {
@@ -156,9 +249,9 @@ pub fn run_in_bundle(bundle: &Path, state_root: &Path, id: &str, run: &RunSpec) 
     // it is reparented to us and we can collect its exit status.
     prctl::set_child_subreaper(true).context("PR_SET_CHILD_SUBREAPER failed")?;
 
-    // libcontainer >= 0.6 returns the container plus an optional fd; keep the fd
-    // alive until the container is done (it is unused with terminal = false).
-    let (mut container, _extra_fd) = ContainerBuilder::new(id.to_owned(), SyscallType::default())
+    // libcontainer >= 0.6 returns the container plus an optional fd (unused with
+    // terminal = false).
+    let (mut container, extra_fd) = ContainerBuilder::new(id.to_owned(), SyscallType::default())
         .with_root_path(state_root)?
         .as_init(bundle)
         .with_systemd(false)
@@ -168,12 +261,14 @@ pub fn run_in_bundle(bundle: &Path, state_root: &Path, id: &str, run: &RunSpec) 
     let Some(pid) = container.pid() else {
         bail!("container has no init pid after start");
     };
-    let status = waitpid(Pid::from_raw(pid.as_raw()), None)?;
-    container.delete(true)?;
-
-    Ok(match status {
-        WaitStatus::Exited(_, code) => code,
-        WaitStatus::Signaled(_, sig, _) => 128 + sig as i32,
-        _ => 1,
+    Ok(Running {
+        pid: Pid::from_raw(pid.as_raw()),
+        container,
+        _extra_fd: extra_fd,
     })
+}
+
+/// Run a container to completion and return the exit code of its init process.
+pub fn run_in_bundle(bundle: &Path, state_root: &Path, id: &str, run: &RunSpec) -> Result<i32> {
+    start_in_bundle(bundle, state_root, id, run)?.wait()
 }

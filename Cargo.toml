@@ -3,10 +3,12 @@ resolver = "2"
 members = [
     "crates/rbuild-build",
     "crates/rbuild-image",
+    "crates/rbuild-parser",
+    "crates/rbuild-runtime",
     "crates/rbuild-exec",
     "crates/rbuild-cli",
-    "crates/rbuild-parser",
 ]
 
 [workspace.package]
 edition = "2021"
+license = "MIT OR Apache-2.0"

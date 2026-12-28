@@ -54,7 +54,7 @@ pub use crate::{
     cache::{Cache, PruneReport},
     mounts::SecretSource,
     stage::DefaultNetwork,
-    util::parse_size,
+    util::{parse_size, resolve_user},
 };
 use crate::{
     ignore::Ignore,
