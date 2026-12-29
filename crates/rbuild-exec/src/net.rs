@@ -9,6 +9,7 @@
 use std::{
     env, fs,
     io::Write,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -191,7 +192,11 @@ fn ensure_nat() -> Result<()> {
     }
 
     let nft = tool("nft").context("neither iptables nor nft was found")?;
-    let mut child = Command::new(&nft)
+    nft_apply(&nft, &nft_script())
+}
+
+fn nft_apply(nft: &Path, script: &str) -> Result<()> {
+    let mut child = Command::new(nft)
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -201,7 +206,7 @@ fn ensure_nat() -> Result<()> {
         .stdin
         .take()
         .context("nft has no stdin")?
-        .write_all(nft_script().as_bytes())?;
+        .write_all(script.as_bytes())?;
     let output = child.wait_with_output()?;
     if !output.status.success() {
         bail!(
@@ -210,6 +215,118 @@ fn ensure_nat() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn nft_table(id: &str) -> String {
+    format!("rbuild_p_{id}")
+}
+
+/// The `-D` arguments deleting the rules of `listing` (`iptables -S`) that match.
+fn deletions(listing: &str, matches: impl Fn(&[&str]) -> bool) -> Vec<Vec<&str>> {
+    listing
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .map(|t| t.trim_matches('"'))
+                .collect::<Vec<_>>()
+        })
+        .filter(|rule| rule.first() == Some(&"-A") && matches(rule))
+        .map(|mut rule| {
+            rule[0] = "-D";
+            rule
+        })
+        .collect()
+}
+
+fn delete_rules(iptables: &Path, table: &str, chain: &str, matches: impl Fn(&[&str]) -> bool) {
+    let Ok(listing) = run(iptables, &["-w", "-t", table, "-S", chain]) else {
+        return;
+    };
+    for rule in deletions(&listing, matches) {
+        let mut args = vec!["-w", "-t", table];
+        args.extend(rule);
+        let _ = run(iptables, &args);
+    }
+}
+
+fn has_pair(rule: &[&str], flag: &str, value: &str) -> bool {
+    rule.windows(2).any(|w| w[0] == flag && w[1] == value)
+}
+
+/// Forward external connections to `host_ip:host_port` to the container, keeping
+/// the client's address. Local connections are left to the userland proxy.
+pub fn publish(
+    id: &str,
+    host_ip: Ipv4Addr,
+    host_port: u16,
+    address: Ipv4Addr,
+    port: u16,
+    protocol: &str,
+) -> Result<()> {
+    if host_ip.is_loopback() {
+        return Ok(());
+    }
+    let destination = format!("{address}:{port}");
+    let (host_ip_text, host_port) = (host_ip.to_string(), host_port.to_string());
+    let port = port.to_string();
+
+    let Some(iptables) = tool("iptables") else {
+        let nft = tool("nft").context("neither iptables nor nft was found")?;
+        let daddr = if host_ip.is_unspecified() {
+            String::new()
+        } else {
+            format!("ip daddr {host_ip} ")
+        };
+        let table = nft_table(id);
+        let script = format!(
+            "table ip {table} {{\n\
+             chain prerouting {{\n\
+             type nat hook prerouting priority -100; policy accept;\n\
+             iifname != \"{BRIDGE}\" {daddr}fib daddr type local \
+             {protocol} dport {host_port} dnat to {destination}\n\
+             }}\n}}\n"
+        );
+        return nft_apply(&nft, &script);
+    };
+
+    // The port is ours now: any other rule for it was left by a killed process.
+    delete_rules(&iptables, "nat", "PREROUTING", |rule| {
+        rule.iter().any(|t| t.starts_with("rbuild:"))
+            && has_pair(rule, "-p", protocol)
+            && has_pair(rule, "--dport", &host_port)
+    });
+
+    let comment = format!("rbuild:{id}");
+    let mut dnat = vec!["!", "-i", BRIDGE, "-p", protocol];
+    if !host_ip.is_unspecified() {
+        dnat.extend(["-d", &host_ip_text]);
+    }
+    dnat.extend(["-m", "addrtype", "--dst-type", "LOCAL"]);
+    dnat.extend(["-m", protocol, "--dport", &host_port]);
+    dnat.extend(["-m", "comment", "--comment", &comment]);
+    dnat.extend(["-j", "DNAT", "--to-destination", &destination]);
+    ensure_iptables_rule(&iptables, Some("nat"), "PREROUTING", &dnat, false)?;
+
+    let address = address.to_string();
+    let mut accept = vec!["-o", BRIDGE, "-d", &address, "-p", protocol];
+    accept.extend(["-m", protocol, "--dport", &port]);
+    accept.extend(["-m", "comment", "--comment", &comment]);
+    accept.extend(["-j", "ACCEPT"]);
+    ensure_iptables_rule(&iptables, None, "FORWARD", &accept, true)
+}
+
+/// Remove the rules [`publish`] added for `id`. Missing rules are not an error.
+pub fn unpublish(id: &str) {
+    if let Some(iptables) = tool("iptables") {
+        let comment = format!("rbuild:{id}");
+        for (table, chain) in [("nat", "PREROUTING"), ("filter", "FORWARD")] {
+            delete_rules(&iptables, table, chain, |rule| {
+                rule.contains(&comment.as_str())
+            });
+        }
+    } else if let Some(nft) = tool("nft") {
+        let _ = run(&nft, &["delete", "table", "ip", &nft_table(id)]);
+    }
 }
 
 /// A network namespace wired to the bridge. Dropping it deletes the namespace
@@ -388,6 +505,16 @@ mod tests {
         assert!(script.contains("hook forward"));
         assert!(script.contains(&format!("iifname \"{BRIDGE}\" accept")));
         assert!(script.starts_with("table ip rbuild\ndelete table ip rbuild\n"));
+    }
+
+    #[test]
+    fn only_matching_rules_are_deleted() {
+        let listing = "-P FORWARD DROP\n\
+            -A FORWARD -m comment --comment \"rbuild:abc\" -j ACCEPT\n\
+            -A FORWARD -m comment --comment rbuild:abcd -j ACCEPT\n";
+        let found = deletions(listing, |rule| rule.contains(&"rbuild:abc"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0][..2], ["-D", "FORWARD"]);
     }
 
     #[test]
