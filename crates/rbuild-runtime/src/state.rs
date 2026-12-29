@@ -203,7 +203,7 @@ impl Store {
                 out.push(container);
             }
         }
-        out.sort_by(|a, b| b.config.created.cmp(&a.config.created));
+        out.sort_by_key(|c| std::cmp::Reverse(c.config.created));
         Ok(out)
     }
 
