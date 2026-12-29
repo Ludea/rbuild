@@ -1016,6 +1016,15 @@ CMD ["sh", "-c", "echo $GREETING from $(pwd); ip -4 addr show eth0 | grep -q 'in
         "from the container\n"
     );
 
+    // A named volume outlives its containers.
+    for script in ["echo kept > /vol/f", "cat /vol/f"] {
+        let output = ctl(
+            "run",
+            &["--rm", "-v", "e2evol:/vol", &image, "sh", "-c", script],
+        );
+        expect_success(&output);
+    }
+
     // Detached: listed as up, logged, stopped, restarted with its files, removed.
     let output = ctl(
         "run",

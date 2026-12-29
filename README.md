@@ -46,7 +46,7 @@ flags, then `RBUILD_REGISTRY_USERNAME`/`RBUILD_REGISTRY_PASSWORD`, then the
 `docker login` config (`credsStore` helpers are not run). Pulling private base images
 uses the same `docker login` config. Registries on `localhost` use http.
 
-### Containers: `run`, `ps`, `stop`, `start`, `rm`, `logs`
+### Containers: `run`, `ps`, `stop`, `start`, `rm`, `logs`, `volume`
 
 ```sh
 sudo rbuild run ./image                      # foreground; exits with the container's code
@@ -58,13 +58,16 @@ sudo rbuild rm -f web
 ```
 
 `run` takes an OCI layout directory or a registry reference, then an optional command.
-Options: `-d`, `--name`, `--rm`, `-e`, `-v HOST:CTR[:ro]`, `-w`, `-u`, `--entrypoint`,
+Options: `-d`, `--name`, `--rm`, `-e`, `-v [HOST|NAME:]CTR[:ro,nocopy]`, `-w`, `-u`, `--entrypoint`,
 `--network bridge|host|none`, `--tag`. There is no daemon: each running container has one
 `rbuild` process waiting for it, and state lives in `--root` (default
 `$RBUILD_ROOT` or `/var/lib/rbuild-runtime`).
 
 Not there yet: `exec`, interactive terminals (`-it`), published ports (`-p`; reach a
-container from the host through its IP, shown by `ps`), named volumes, resource limits.
+container from the host through its IP, shown by `ps`), resource limits.
+
+Volumes behave like Docker's: named and anonymous volumes (including the image's
+`VOLUME`s) start with the image's files; `--rm` and `rm -v` remove anonymous ones.
 
 ### `rbuild cache prune|size`
 

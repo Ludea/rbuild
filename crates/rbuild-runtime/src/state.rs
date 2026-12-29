@@ -35,6 +35,12 @@ pub struct Volume {
     pub source: PathBuf,
     pub target: String,
     pub readonly: bool,
+    /// Set for named and anonymous volumes, not for host binds.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Removed with `run --rm` and `rm -v`.
+    #[serde(default)]
+    pub anonymous: bool,
 }
 
 /// Fixed when the container is created.
@@ -133,7 +139,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
-        for dir in ["containers", "images", "blobs", "runtime"] {
+        for dir in ["containers", "images", "blobs", "runtime", "volumes"] {
             fs::create_dir_all(root.join(dir)).with_context(|| {
                 format!("cannot create {} (are you root?)", root.join(dir).display())
             })?;

@@ -12,7 +12,10 @@ use rbuild_exec::{
     step::{MountSpec, NetworkMode, RunSpec},
 };
 
-use crate::state::{now, start_time, ContainerConfig, Network, RunState, Status, Store};
+use crate::{
+    state::{now, start_time, ContainerConfig, Network, RunState, Status, Store},
+    volume::resolve_in_root,
+};
 
 /// Run the container `id`. Returns the exit code of its init process.
 pub fn supervise(store: &Store, id: &str) -> Result<i32> {
@@ -40,6 +43,7 @@ pub fn supervise(store: &Store, id: &str) -> Result<i32> {
     store.save_state(id, &state)?;
     if config.auto_remove {
         store.delete(id)?;
+        crate::remove_anonymous_volumes(store, &config);
     }
     result
 }
@@ -59,7 +63,7 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
     // The writable layer stays in `upper`, so a stopped container can be restarted.
     overlay::detach(&merged);
     let mut overlay = Overlay::mount(&lower, &upper, &work, &merged)?;
-    fs::create_dir_all(merged.join(config.cwd.trim_start_matches('/')))?;
+    fs::create_dir_all(resolve_in_root(&merged, &config.cwd)?)?;
 
     // `bridge` owns the network namespace until the container has exited.
     let (network, bridge) = match config.network {

@@ -61,6 +61,16 @@ enum Command {
         /// Kill running containers first
         #[arg(short, long)]
         force: bool,
+        /// Also remove their anonymous volumes
+        #[arg(short, long)]
+        volumes: bool,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Manage volumes
+    Volume {
+        #[command(subcommand)]
+        action: VolumeCommand,
         #[command(flatten)]
         root: RootArg,
     },
@@ -100,6 +110,19 @@ enum Command {
     Cache {
         #[command(subcommand)]
         action: CacheCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum VolumeCommand {
+    /// Create a volume
+    Create { name: String },
+    /// List volumes
+    Ls,
+    /// Remove unused volumes
+    Rm {
+        #[arg(required = true)]
+        names: Vec<String>,
     },
 }
 
@@ -163,7 +186,7 @@ struct RunArgs {
     /// KEY=VALUE, or KEY to pass the host's value (repeatable)
     #[arg(short, long = "env")]
     env: Vec<String>,
-    /// HOST_PATH:CONTAINER_PATH[:ro] (repeatable)
+    /// [HOST_PATH|NAME:]CONTAINER_PATH[:ro] (repeatable)
     #[arg(short, long = "volume")]
     volume: Vec<String>,
     #[arg(short, long)]
@@ -533,6 +556,7 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "start",
         "rm",
         "logs",
+        "volume",
         "__supervise",
         "help",
         "-h",
@@ -603,13 +627,35 @@ async fn main() -> Result<()> {
         Command::Rm {
             containers,
             force,
+            volumes,
             root,
         } => {
             let store = root.open()?;
             for reference in containers {
                 let id = store.find(&reference)?.config.id;
-                runtime::remove(&store, &id, force)?;
+                runtime::remove(&store, &id, force, volumes)?;
                 println!("{reference}");
+            }
+            Ok(())
+        }
+        Command::Volume { action, root } => {
+            let store = root.open()?;
+            match action {
+                VolumeCommand::Create { name } => {
+                    store.create_volume(&name)?;
+                    println!("{name}");
+                }
+                VolumeCommand::Ls => {
+                    for name in store.volumes()? {
+                        println!("{name}");
+                    }
+                }
+                VolumeCommand::Rm { names } => {
+                    for name in names {
+                        store.remove_volume(&name)?;
+                        println!("{name}");
+                    }
+                }
             }
             Ok(())
         }

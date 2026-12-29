@@ -5,12 +5,12 @@
 mod image;
 mod state;
 mod supervise;
+mod volume;
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Write},
     os::unix::process::CommandExt,
-    path::PathBuf,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -39,7 +39,7 @@ pub struct CreateOptions {
     pub env: Vec<String>,
     pub workdir: Option<String>,
     pub user: Option<String>,
-    /// `HOST_PATH:CONTAINER_PATH[:ro|rw]`.
+    /// `TARGET` or `HOST_PATH|NAME:TARGET[:OPTIONS]`.
     pub volumes: Vec<String>,
     pub network: Network,
     pub auto_remove: bool,
@@ -78,31 +78,6 @@ fn merge_env(mut env: Vec<String>, extra: &[String]) -> Vec<String> {
         env.push(DEFAULT_PATH.to_owned());
     }
     env
-}
-
-fn parse_volume(spec: &str) -> Result<Volume> {
-    let parts: Vec<&str> = spec.split(':').collect();
-    let (source, target, readonly) = match parts.as_slice() {
-        [source, target] => (*source, *target, false),
-        [source, target, "ro"] => (*source, *target, true),
-        [source, target, "rw"] => (*source, *target, false),
-        _ => bail!("invalid volume {spec:?}, expected HOST:CONTAINER[:ro|rw]"),
-    };
-    if !(source.starts_with('/') || source.starts_with('.')) {
-        bail!("named volumes are not supported, use a path such as ./{source}");
-    }
-    if !target.starts_with('/') || target == "/" {
-        bail!("invalid volume target {target:?}: it must be an absolute path below /");
-    }
-    let source = PathBuf::from(source);
-    if !source.exists() {
-        fs::create_dir_all(&source)?;
-    }
-    Ok(Volume {
-        source: source.canonicalize()?,
-        target: target.to_owned(),
-        readonly,
-    })
 }
 
 fn valid_name(name: &str) -> bool {
@@ -156,11 +131,17 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
     if !cwd.starts_with('/') || cwd.split('/').any(|s| s == "..") {
         bail!("invalid working directory {cwd:?}");
     }
-    let volumes = options
+    let specs = options
         .volumes
         .iter()
-        .map(|v| parse_volume(v))
+        .map(|v| volume::parse(v))
         .collect::<Result<Vec<_>>>()?;
+    let image_volumes: Vec<String> = config["Volumes"]
+        .as_object()
+        .map(|v| v.keys().cloned().collect())
+        .unwrap_or_default();
+    let rootfs = store.image_dir(&image.id).join("rootfs");
+    let volumes = volume::prepare(store, &rootfs, specs, &image_volumes)?;
 
     let id = state::new_id();
     let name = options
@@ -269,8 +250,8 @@ pub fn stop(store: &Store, id: &str, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-/// Delete a container and its writable layer.
-pub fn remove(store: &Store, id: &str, force: bool) -> Result<()> {
+/// Delete a container and its writable layer; with `volumes`, its anonymous volumes.
+pub fn remove(store: &Store, id: &str, force: bool, volumes: bool) -> Result<()> {
     let container = store.load(id)?;
     if container.state.status == Status::Running {
         if !force {
@@ -283,8 +264,19 @@ pub fn remove(store: &Store, id: &str, force: bool) -> Result<()> {
     }
     if store.container_dir(id).exists() {
         store.delete(id)?;
+        if volumes {
+            remove_anonymous_volumes(store, &container.config);
+        }
     }
     Ok(())
+}
+
+pub(crate) fn remove_anonymous_volumes(store: &Store, config: &ContainerConfig) {
+    let names = config.volumes.iter().filter(|v| v.anonymous);
+    for name in names.filter_map(|v| v.name.as_deref()) {
+        // Like Docker, a volume another container still uses is kept.
+        let _ = store.remove_volume(name);
+    }
 }
 
 /// Write the output of a detached container to `out`; with `follow`, until it stops.
@@ -323,18 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn volumes_and_names() {
-        let dir = std::env::temp_dir().join(format!("rbuild-vol-{}", std::process::id()));
-        let spec = format!("{}:/data:ro", dir.display());
-        let v = parse_volume(&spec).unwrap();
-        assert!(v.readonly && v.target == "/data" && v.source.is_dir());
-        assert!(parse_volume("name:/data").is_err());
-        assert!(parse_volume("/a:relative").is_err());
-        assert!(parse_volume("/a:/").is_err());
-        assert!(parse_volume("/a").is_err());
-        assert!(parse_volume("/a:/b:zz").is_err());
-        let _ = fs::remove_dir_all(&dir);
-
+    fn container_names() {
         assert!(valid_name("web-1.a_b"));
         assert!(!valid_name("-x") && !valid_name("a b") && !valid_name(""));
     }
