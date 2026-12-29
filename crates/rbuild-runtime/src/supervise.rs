@@ -8,8 +8,9 @@ use rbuild_build::resolve_user;
 use rbuild_exec::{
     net::{self, BridgeNet},
     overlay::{self, Overlay},
-    run::{forward_signals, send_signal, start_in_bundle},
+    run::{forward_signals, send_signal, start_in_bundle, Io},
     step::{MountSpec, NetworkMode, RunSpec},
+    tty,
 };
 
 use crate::{
@@ -129,7 +130,11 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
     let runtime = store.runtime_dir();
     let _ = fs::remove_dir_all(runtime.join(&config.id));
     forward_signals()?;
-    let running = start_in_bundle(&bundle, &runtime, &config.id, &spec)?;
+    let io = Io {
+        terminal: config.tty,
+        stdin: config.interactive,
+    };
+    let mut running = start_in_bundle(&bundle, &runtime, &config.id, &spec, io)?;
 
     // The proxy threads start after libcontainer has forked.
     state.ports = listeners.iter().map(|(port, _)| *port).collect();
@@ -147,6 +152,11 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
         _ => None,
     };
 
+    let session = running
+        .take_terminal()
+        .map(|master| tty::attach(master, config.interactive))
+        .transpose()?;
+
     state.status = Status::Running;
     state.pid = Some(running.pid());
     state.ip = bridge.as_ref().map(|b| b.address().to_owned());
@@ -154,6 +164,9 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
     store.save_state(&config.id, state)?;
 
     let code = running.wait()?;
+    if let Some(session) = session {
+        session.finish();
+    }
     overlay.unmount()?;
     Ok(code)
 }

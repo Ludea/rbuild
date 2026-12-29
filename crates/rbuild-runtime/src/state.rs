@@ -86,6 +86,12 @@ pub struct ContainerConfig {
     pub network: Network,
     #[serde(default)]
     pub ports: Vec<PortBinding>,
+    /// `-t`: the container has a pseudoterminal.
+    #[serde(default)]
+    pub tty: bool,
+    /// `-i`: the container reads stdin.
+    #[serde(default)]
+    pub interactive: bool,
     pub auto_remove: bool,
     pub created: u64,
 }
@@ -301,6 +307,8 @@ mod tests {
             volumes: Vec::new(),
             network: Network::Host,
             ports: Vec::new(),
+            tty: false,
+            interactive: false,
             auto_remove: false,
             created,
         }

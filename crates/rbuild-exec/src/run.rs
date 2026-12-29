@@ -1,5 +1,6 @@
 use std::{
-    fs,
+    collections::HashMap,
+    fs::{self, File},
     os::fd::OwnedFd,
     path::Path,
     sync::atomic::{AtomicI32, Ordering},
@@ -21,18 +22,21 @@ use nix::{
 };
 use serde_json::{json, Value};
 
-use crate::step::{NetworkMode, RunSpec};
+use crate::{
+    step::{NetworkMode, RunSpec},
+    tty,
+};
 
 /// Build config.json from oci-spec's default runtime spec, patched via JSON
 /// so we only depend on the serialized field names.
-fn spec_json(run: &RunSpec) -> Result<Value> {
+fn spec_json(run: &RunSpec, terminal: bool) -> Result<Value> {
     let mut spec = serde_json::to_value(oci_spec::runtime::Spec::default())?;
 
     spec["root"] = json!({ "path": "rootfs", "readonly": false });
     spec["process"]["args"] = json!(run.args);
     spec["process"]["env"] = json!(run.env);
     spec["process"]["cwd"] = json!(run.cwd);
-    spec["process"]["terminal"] = json!(false);
+    spec["process"]["terminal"] = json!(terminal);
     if let Some((uid, gid)) = run.user {
         spec["process"]["user"] = json!({ "uid": uid, "gid": gid });
     }
@@ -186,8 +190,8 @@ pub fn send_signal(pid: i32, force: bool) -> Result<()> {
 pub struct Running {
     container: Container,
     pid: Pid,
-    // libcontainer may hand back a fd that must live as long as the container.
-    _extra_fd: Option<OwnedFd>,
+    // The pty master, when the container has a terminal.
+    terminal: Option<OwnedFd>,
 }
 
 impl Running {
@@ -196,31 +200,51 @@ impl Running {
         self.pid.as_raw()
     }
 
+    /// The pty master of a container started with a terminal.
+    pub fn take_terminal(&mut self) -> Option<OwnedFd> {
+        self.terminal.take()
+    }
+
     /// Wait for the init process, then delete the container. Returns its exit code.
     pub fn wait(mut self) -> Result<i32> {
-        let mut signals = 0;
-        let status = loop {
-            match waitpid(self.pid, None) {
-                Ok(status) => break status,
-                Err(Errno::EINTR) => {
-                    let pending = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
-                    if let Ok(signal) = Signal::try_from(pending) {
-                        signals += 1;
-                        let signal = if signals > 1 { Signal::SIGKILL } else { signal };
-                        let _ = kill(self.pid, signal);
-                    }
-                }
-                Err(e) => return Err(e).context("waiting for the container failed"),
-            }
-        };
+        let code = wait_pid(self.pid)?;
         self.container.delete(true)?;
-
-        Ok(match status {
-            WaitStatus::Exited(_, code) => code,
-            WaitStatus::Signaled(_, sig, _) => 128 + sig as i32,
-            _ => 1,
-        })
+        Ok(code)
     }
+}
+
+/// Wait for a child, forwarding the signals received meanwhile. Returns its exit code.
+fn wait_pid(pid: Pid) -> Result<i32> {
+    let mut signals = 0;
+    let status = loop {
+        match waitpid(pid, None) {
+            Ok(status) => break status,
+            Err(Errno::EINTR) => {
+                let pending = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
+                if let Ok(signal) = Signal::try_from(pending) {
+                    signals += 1;
+                    let signal = if signals > 1 { Signal::SIGKILL } else { signal };
+                    let _ = kill(pid, signal);
+                }
+            }
+            Err(e) => return Err(e).context("waiting for the container failed"),
+        }
+    };
+
+    Ok(match status {
+        WaitStatus::Exited(_, code) => code,
+        WaitStatus::Signaled(_, sig, _) => 128 + sig as i32,
+        _ => 1,
+    })
+}
+
+/// How the init process of a container is connected.
+#[derive(Debug, Clone, Copy)]
+pub struct Io {
+    /// Give it a pseudoterminal: see [`Running::take_terminal`].
+    pub terminal: bool,
+    /// Let it read this process's stdin.
+    pub stdin: bool,
 }
 
 /// Create and start the container described by `run` in `bundle` (rootfs must
@@ -231,6 +255,7 @@ pub fn start_in_bundle(
     state_root: &Path,
     id: &str,
     run: &RunSpec,
+    io: Io,
 ) -> Result<Running> {
     // Mount point for the resolv.conf bind mount.
     let resolv = bundle.join("rootfs/etc/resolv.conf");
@@ -241,7 +266,7 @@ pub fn start_in_bundle(
 
     fs::write(
         bundle.join("config.json"),
-        serde_json::to_vec_pretty(&spec_json(run)?)?,
+        serde_json::to_vec_pretty(&spec_json(run, io.terminal)?)?,
     )?;
     fs::create_dir_all(state_root)?;
 
@@ -249,12 +274,16 @@ pub fn start_in_bundle(
     // it is reparented to us and we can collect its exit status.
     prctl::set_child_subreaper(true).context("PR_SET_CHILD_SUBREAPER failed")?;
 
-    // libcontainer >= 0.6 returns the container plus an optional fd (unused with
-    // terminal = false).
-    let (mut container, extra_fd) = ContainerBuilder::new(id.to_owned(), SyscallType::default())
-        .with_root_path(state_root)?
+    let mut builder =
+        ContainerBuilder::new(id.to_owned(), SyscallType::default()).with_root_path(state_root)?;
+    if !io.stdin && !io.terminal {
+        builder = builder.with_stdin(File::open("/dev/null")?);
+    }
+    // In the foreground, libcontainer hands back the pty master itself.
+    let (mut container, terminal) = builder
         .as_init(bundle)
         .with_systemd(false)
+        .with_detach(!io.terminal)
         .build()?;
     container.start()?;
 
@@ -264,11 +293,77 @@ pub fn start_in_bundle(
     Ok(Running {
         pid: Pid::from_raw(pid.as_raw()),
         container,
-        _extra_fd: extra_fd,
+        terminal,
     })
 }
 
 /// Run a container to completion and return the exit code of its init process.
 pub fn run_in_bundle(bundle: &Path, state_root: &Path, id: &str, run: &RunSpec) -> Result<i32> {
-    start_in_bundle(bundle, state_root, id, run)?.wait()
+    let io = Io {
+        terminal: false,
+        stdin: true,
+    };
+    start_in_bundle(bundle, state_root, id, run, io)?.wait()
+}
+
+/// A command to run in a running container.
+pub struct ExecSpec {
+    pub args: Vec<String>,
+    /// `KEY=VALUE`, overriding the container's environment.
+    pub env: Vec<String>,
+    pub cwd: Option<String>,
+    /// uid and gid; the container's user when `None`.
+    pub user: Option<(u32, u32)>,
+    pub tty: bool,
+    pub interactive: bool,
+    pub detach: bool,
+}
+
+/// Run a command in the namespaces and cgroup of the running container `id`.
+/// Returns its exit code, or 0 at once when detached.
+pub fn exec(state_root: &Path, id: &str, exec: &ExecSpec) -> Result<i32> {
+    let mut builder =
+        ContainerBuilder::new(id.to_owned(), SyscallType::default()).with_root_path(state_root)?;
+    if exec.detach {
+        let null = || File::options().read(true).write(true).open("/dev/null");
+        builder = builder
+            .with_stdin(null()?)
+            .with_stdout(null()?)
+            .with_stderr(null()?);
+    } else {
+        if !exec.interactive && !exec.tty {
+            builder = builder.with_stdin(File::open("/dev/null")?);
+        }
+        prctl::set_child_subreaper(true).context("PR_SET_CHILD_SUBREAPER failed")?;
+        forward_signals()?;
+    }
+
+    let env: HashMap<String, String> = exec
+        .env
+        .iter()
+        .filter_map(|e| e.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let (pid, terminal) = builder
+        .as_tenant()
+        .with_container_args(exec.args.clone())
+        .with_env(env)
+        .with_cwd(exec.cwd.clone())
+        .with_user(exec.user.map(|(uid, _)| uid))
+        .with_group(exec.user.map(|(_, gid)| gid))
+        .with_tty(exec.tty && !exec.detach)
+        .with_detach(exec.detach)
+        .build()?;
+    if exec.detach {
+        return Ok(0);
+    }
+
+    let session = terminal
+        .map(|master| tty::attach(master, exec.interactive))
+        .transpose()?;
+    let code = wait_pid(Pid::from_raw(pid.as_raw()))?;
+    if let Some(session) = session {
+        session.finish();
+    }
+    Ok(code)
 }

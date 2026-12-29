@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
+    io::IsTerminal,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -10,7 +11,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use rbuild_build::{build, parse_size, BuildOptions, Cache, DefaultNetwork, SecretSource};
 use rbuild_image::push::{credentials_from_docker_config, push, registry_of, Credentials};
-use rbuild_runtime::{self as runtime, Container, CreateOptions, Network, Status, Store};
+use rbuild_runtime::{
+    self as runtime, Container, CreateOptions, ExecOptions, Network, Status, Store,
+};
 
 /// Build OCI images from Dockerfiles, without Docker.
 /// Builds require root (overlayfs + libcontainer).
@@ -67,6 +70,8 @@ enum Command {
         #[command(flatten)]
         root: RootArg,
     },
+    /// Run a command in a running container
+    Exec(ExecArgs),
     /// List the published ports of a container
     Port {
         container: String,
@@ -184,6 +189,12 @@ struct RunArgs {
     /// Run in the background and print the container id
     #[arg(short, long)]
     detach: bool,
+    /// Keep stdin open
+    #[arg(short, long)]
+    interactive: bool,
+    /// Allocate a pseudoterminal
+    #[arg(short, long)]
+    tty: bool,
     #[arg(long)]
     name: Option<String>,
     /// Remove the container when it exits
@@ -217,6 +228,59 @@ struct RunArgs {
     root: RootArg,
 }
 
+#[derive(clap::Args)]
+struct ExecArgs {
+    /// Keep stdin open
+    #[arg(short, long)]
+    interactive: bool,
+    /// Allocate a pseudoterminal
+    #[arg(short, long)]
+    tty: bool,
+    /// Run in the background
+    #[arg(short, long)]
+    detach: bool,
+    /// KEY=VALUE, or KEY to pass the host's value (repeatable)
+    #[arg(short, long = "env")]
+    env: Vec<String>,
+    #[arg(short, long)]
+    workdir: Option<String>,
+    #[arg(short, long)]
+    user: Option<String>,
+    #[command(flatten)]
+    root: RootArg,
+    container: String,
+    /// Command and arguments
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+}
+
+/// Docker's check for `-it` with a redirected stdin.
+fn require_terminal(interactive: bool, tty: bool) -> Result<()> {
+    if interactive && tty && !std::io::stdin().is_terminal() {
+        anyhow::bail!("the input device is not a TTY");
+    }
+    Ok(())
+}
+
+fn exec_command(args: ExecArgs) -> Result<()> {
+    if !args.detach {
+        require_terminal(args.interactive, args.tty)?;
+    }
+    let store = args.root.open()?;
+    let id = store.find(&args.container)?.config.id;
+    let options = ExecOptions {
+        args: args.args,
+        env: args.env,
+        workdir: args.workdir,
+        user: args.user,
+        tty: args.tty,
+        interactive: args.interactive,
+        detach: args.detach,
+    };
+    let code = runtime::exec(&store, &id, options)?;
+    std::process::exit(code)
+}
+
 fn parse_run_network(s: &str) -> Result<Network, String> {
     match s {
         "bridge" => Ok(Network::Bridge),
@@ -240,6 +304,9 @@ fn supervisor_command(store: &Store, id: &str) -> Result<std::process::Command> 
 }
 
 async fn run_command(args: RunArgs) -> Result<()> {
+    if !args.detach {
+        require_terminal(args.interactive, args.tty)?;
+    }
     let store = args.root.open()?;
     let options = CreateOptions {
         image: args.image,
@@ -254,6 +321,8 @@ async fn run_command(args: RunArgs) -> Result<()> {
         network: args.network,
         publish: args.publish,
         publish_all: args.publish_all,
+        tty: args.tty,
+        interactive: args.interactive,
         auto_remove: args.rm,
     };
     let id = runtime::create(&store, options).await?;
@@ -586,6 +655,7 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "logs",
         "volume",
         "port",
+        "exec",
         "__supervise",
         "help",
         "-h",
@@ -621,6 +691,7 @@ async fn main() -> Result<()> {
         Command::Cache { action } => cache_command(action),
         Command::Build(args) => build_command(args).await,
         Command::Run(args) => run_command(args).await,
+        Command::Exec(args) => exec_command(args),
         Command::Ps { all, quiet, root } => {
             let containers: Vec<Container> = root
                 .open()?

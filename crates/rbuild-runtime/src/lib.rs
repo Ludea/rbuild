@@ -18,7 +18,8 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use rbuild_exec::run::send_signal;
+use rbuild_build::resolve_user;
+use rbuild_exec::run::{self, send_signal, ExecSpec};
 use serde_json::Value;
 
 pub use state::{
@@ -49,6 +50,8 @@ pub struct CreateOptions {
     pub publish: Vec<String>,
     /// Publish every port the image exposes on a random host port.
     pub publish_all: bool,
+    pub tty: bool,
+    pub interactive: bool,
     pub auto_remove: bool,
 }
 
@@ -67,16 +70,27 @@ fn env_key(entry: &str) -> &str {
     entry.split_once('=').map_or(entry, |(k, _)| k)
 }
 
+/// `KEY=VALUE` as is; `KEY` takes the host's value, if it has one.
+fn expand_env(entry: &str) -> Option<String> {
+    if entry.contains('=') {
+        return Some(entry.to_owned());
+    }
+    let value = std::env::var(entry).ok()?;
+    Some(format!("{entry}={value}"))
+}
+
+/// Like Docker, a terminal comes with `TERM` unless one is already set.
+fn default_term(env: &mut Vec<String>, existing: &[String]) {
+    if !env.iter().chain(existing).any(|e| env_key(e) == "TERM") {
+        env.push("TERM=xterm".to_owned());
+    }
+}
+
 /// The image's environment overridden by `extra`, with a PATH.
 fn merge_env(mut env: Vec<String>, extra: &[String]) -> Vec<String> {
     for entry in extra {
-        let entry = if entry.contains('=') {
-            entry.clone()
-        } else {
-            match std::env::var(entry) {
-                Ok(value) => format!("{entry}={value}"),
-                Err(_) => continue,
-            }
+        let Some(entry) = expand_env(entry) else {
+            continue;
         };
         env.retain(|e| env_key(e) != env_key(&entry));
         env.push(entry);
@@ -161,6 +175,11 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
     let rootfs = store.image_dir(&image.id).join("rootfs");
     let volumes = volume::prepare(store, &rootfs, specs, &image_volumes)?;
 
+    let mut env = merge_env(strings(&config["Env"]), &options.env);
+    if options.tty {
+        default_term(&mut env, &[]);
+    }
+
     let id = state::new_id();
     let name = options
         .name
@@ -172,7 +191,7 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
         image: options.image.clone(),
         image_id: image.id,
         args,
-        env: merge_env(strings(&config["Env"]), &options.env),
+        env,
         cwd,
         user: options
             .user
@@ -181,6 +200,8 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
         volumes,
         network: options.network,
         ports,
+        tty: options.tty,
+        interactive: options.interactive,
         auto_remove: options.auto_remove,
         created: state::now(),
     })?;
@@ -296,6 +317,46 @@ pub(crate) fn remove_anonymous_volumes(store: &Store, config: &ContainerConfig) 
         // Like Docker, a volume another container still uses is kept.
         let _ = store.remove_volume(name);
     }
+}
+
+/// A command for [`exec`].
+pub struct ExecOptions {
+    pub args: Vec<String>,
+    /// `KEY=VALUE`, or `KEY` to pass the host's value.
+    pub env: Vec<String>,
+    pub workdir: Option<String>,
+    pub user: Option<String>,
+    pub tty: bool,
+    pub interactive: bool,
+    pub detach: bool,
+}
+
+/// Run a command in a running container. Returns its exit code.
+pub fn exec(store: &Store, id: &str, options: ExecOptions) -> Result<i32> {
+    let container = store.load(id)?;
+    if container.state.status != Status::Running {
+        bail!("container {} is not running", container.config.name);
+    }
+    let rootfs = store.container_dir(id).join("bundle/rootfs");
+    let user = options
+        .user
+        .as_deref()
+        .map(|user| resolve_user(&rootfs, user))
+        .transpose()?;
+    let mut env: Vec<String> = options.env.iter().filter_map(|e| expand_env(e)).collect();
+    if options.tty {
+        default_term(&mut env, &container.config.env);
+    }
+    let spec = ExecSpec {
+        args: options.args,
+        env,
+        cwd: options.workdir,
+        user,
+        tty: options.tty,
+        interactive: options.interactive,
+        detach: options.detach,
+    };
+    run::exec(&store.runtime_dir(), id, &spec)
 }
 
 /// Write the output of a detached container to `out`; with `follow`, until it stops.
