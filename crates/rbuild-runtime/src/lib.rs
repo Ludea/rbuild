@@ -2,6 +2,7 @@
 //! `start`, `rm` and `logs`. Each running container has one rbuild process
 //! waiting for it; its state is kept in files (see [`Store`]).
 
+mod catalog;
 mod image;
 mod limits;
 mod ports;
@@ -23,6 +24,7 @@ use rbuild_build::resolve_user;
 use rbuild_exec::run::{self, send_signal, ExecSpec};
 use serde_json::Value;
 
+pub use catalog::{pull_image, tag_image, ImageInfo};
 pub use limits::{LimitOptions, Limits};
 pub use state::{
     Container, ContainerConfig, Network, PortBinding, Protocol, RunState, Status, Store, Volume,

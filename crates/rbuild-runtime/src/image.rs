@@ -82,23 +82,42 @@ fn unpack(store: &Store, id: &str, layers: &Layers) -> Result<()> {
     Ok(())
 }
 
-/// `reference` is an OCI layout directory (as written by `rbuild build`) or a
-/// registry reference.
+/// Unpack and keep the configuration next to the files.
+fn save(store: &Store, id: String, config: Value, layers: &Layers) -> Result<Image> {
+    unpack(store, &id, layers)?;
+    let path = store.image_dir(&id).join("config.json");
+    if !path.is_file() {
+        fs::write(&path, serde_json::to_vec(&config)?)?;
+    }
+    Ok(Image { id, config })
+}
+
+/// Pull `reference` from its registry and record its name.
+pub(crate) async fn fetch(store: &Store, reference: &str) -> Result<Image> {
+    let blobs = BlobStore::open(&store.blobs_dir())?;
+    let pulled = pull(reference, &Platform::host(), &blobs).await?;
+    let id = sha256_hex(&serde_json::to_vec(&pulled.config)?);
+    let layers = pulled
+        .layers
+        .into_iter()
+        .map(|l| (l.media_type, l.path))
+        .collect();
+    let image = save(store, id, pulled.config, &layers)?;
+    store.set_tag(reference, &image.id)?;
+    Ok(image)
+}
+
+/// `reference` is an OCI layout directory (as written by `rbuild build`), a local
+/// image or a registry reference. Like Docker, local images are not pulled again.
 pub(crate) async fn prepare(store: &Store, reference: &str, tag: Option<&str>) -> Result<Image> {
     let path = Path::new(reference);
-    let (id, config, layers) = if path.join("index.json").is_file() {
-        read_layout(path, tag)?
-    } else {
-        let blobs = BlobStore::open(&store.blobs_dir())?;
-        let pulled = pull(reference, &Platform::host(), &blobs).await?;
-        let id = sha256_hex(&serde_json::to_vec(&pulled.config)?);
-        let layers = pulled
-            .layers
-            .into_iter()
-            .map(|l| (l.media_type, l.path))
-            .collect();
-        (id, pulled.config, layers)
-    };
-    unpack(store, &id, &layers)?;
-    Ok(Image { id, config })
+    if path.join("index.json").is_file() {
+        let (id, config, layers) = read_layout(path, tag)?;
+        return save(store, id, config, &layers);
+    }
+    if let Some(id) = store.resolve_image(reference)? {
+        let config = store.image_config(&id)?;
+        return Ok(Image { id, config });
+    }
+    fetch(store, reference).await
 }

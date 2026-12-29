@@ -180,7 +180,14 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
-        for dir in ["containers", "images", "blobs", "runtime", "volumes"] {
+        for dir in [
+            "containers",
+            "images",
+            "blobs",
+            "runtime",
+            "volumes",
+            "tags",
+        ] {
             fs::create_dir_all(root.join(dir)).with_context(|| {
                 format!("cannot create {} (are you root?)", root.join(dir).display())
             })?;

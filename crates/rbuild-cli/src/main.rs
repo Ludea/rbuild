@@ -12,7 +12,8 @@ use clap::{Args, Parser, Subcommand};
 use rbuild_build::{build, parse_size, BuildOptions, Cache, DefaultNetwork, SecretSource};
 use rbuild_image::push::{credentials_from_docker_config, push, registry_of, Credentials};
 use rbuild_runtime::{
-    self as runtime, Container, CreateOptions, ExecOptions, LimitOptions, Network, Status, Store,
+    self as runtime, Container, CreateOptions, ExecOptions, ImageInfo, LimitOptions, Network,
+    Status, Store,
 };
 
 /// Build OCI images from Dockerfiles, without Docker.
@@ -67,6 +68,36 @@ enum Command {
         /// Also remove their anonymous volumes
         #[arg(short, long)]
         volumes: bool,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// List local images
+    Images {
+        /// Print only the image ids
+        #[arg(short, long)]
+        quiet: bool,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Download an image from a registry
+    Pull {
+        reference: String,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Name a local image, a layout directory or a registry image
+    Tag {
+        source: String,
+        target: String,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Remove images
+    Rmi {
+        #[arg(required = true)]
+        images: Vec<String>,
+        #[arg(short, long)]
+        force: bool,
         #[command(flatten)]
         root: RootArg,
     },
@@ -407,6 +438,48 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+/// Decimal units, like Docker.
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        b if b < 1_000 => format!("{b}B"),
+        b if b < 1_000_000 => format!("{:.1}kB", b as f64 / 1e3),
+        b if b < 1_000_000_000 => format!("{:.1}MB", b as f64 / 1e6),
+        b => format!("{:.2}GB", b as f64 / 1e9),
+    }
+}
+
+fn print_images(images: &[ImageInfo], quiet: bool) {
+    if !quiet {
+        println!(
+            "{:<40}  {:<20}  {:<12}  {:<10}  SIZE",
+            "REPOSITORY", "TAG", "IMAGE ID", "CREATED"
+        );
+    }
+    for image in images {
+        let id = image.id.get(..12).unwrap_or(&image.id);
+        if quiet {
+            println!("{id}");
+            continue;
+        }
+        let created = image.created.as_deref().and_then(|c| c.get(..10));
+        let mut names: Vec<(&str, &str)> = image
+            .tags
+            .iter()
+            .map(|t| t.rsplit_once(':').unwrap_or((t, "<none>")))
+            .collect();
+        if names.is_empty() {
+            names.push(("<none>", "<none>"));
+        }
+        for (repository, tag) in names {
+            println!(
+                "{repository:<40}  {tag:<20}  {id:<12}  {:<10}  {}",
+                created.unwrap_or(""),
+                size_text(image.size)
+            );
+        }
+    }
+}
+
 fn ports_text(container: &Container) -> String {
     let ports = container.state.ports.iter().map(|p| {
         format!(
@@ -686,6 +759,10 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "volume",
         "port",
         "exec",
+        "images",
+        "pull",
+        "tag",
+        "rmi",
         "__supervise",
         "help",
         "-h",
@@ -722,6 +799,33 @@ async fn main() -> Result<()> {
         Command::Build(args) => build_command(args).await,
         Command::Run(args) => run_command(args).await,
         Command::Exec(args) => exec_command(args),
+        Command::Images { quiet, root } => {
+            print_images(&root.open()?.images()?, quiet);
+            Ok(())
+        }
+        Command::Pull { reference, root } => {
+            let id = runtime::pull_image(&root.open()?, &reference).await?;
+            println!("sha256:{id}");
+            Ok(())
+        }
+        Command::Tag {
+            source,
+            target,
+            root,
+        } => runtime::tag_image(&root.open()?, &source, &target).await,
+        Command::Rmi {
+            images,
+            force,
+            root,
+        } => {
+            let store = root.open()?;
+            for image in images {
+                for line in store.remove_image(&image, force)? {
+                    println!("{line}");
+                }
+            }
+            Ok(())
+        }
         Command::Ps { all, quiet, root } => {
             let containers: Vec<Container> = root
                 .open()?

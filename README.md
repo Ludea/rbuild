@@ -66,6 +66,9 @@ Options: `-d`, `-i`, `-t`, `--name`, `--rm`, `-p`, `-P`, `-e`, `-v [HOST|NAME:]C
 Resource limits (cgroups): `-m`, `--memory-swap`, `--memory-reservation`, `--cpus`,
 `-c`, `--cpuset-cpus`, `--pids-limit`.
 
+`rbuild images`, `pull`, `tag` and `rmi` manage local images. `run` uses a local
+name before pulling; `rbuild tag ./image app:1.0` names a built layout.
+
 `rbuild exec [-i] [-t] [-d] [-e] [-w] [-u] NAME CMD` runs a command in a running
 container. `-it` gives a terminal, for `run` and `exec`.
 

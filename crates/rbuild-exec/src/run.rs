@@ -94,6 +94,21 @@ fn spec_json(run: &RunSpec, terminal: bool, resources: &Value) -> Result<Value> 
         for (name, limits) in resources {
             spec["linux"]["resources"][name] = limits.clone();
         }
+        // Containers (not RUN steps) see their own cgroup, not the host's tree.
+        if let Some(ns) = spec["linux"]["namespaces"].as_array_mut() {
+            if !ns.iter().any(|n| n["type"] == "cgroup") {
+                ns.push(json!({ "type": "cgroup" }));
+            }
+        }
+        if let Some(mounts) = spec["mounts"].as_array_mut() {
+            mounts.retain(|m| m["destination"] != "/sys/fs/cgroup");
+            mounts.push(json!({
+                "destination": "/sys/fs/cgroup",
+                "type": "cgroup",
+                "source": "cgroup",
+                "options": ["nosuid", "noexec", "nodev", "relatime", "ro"],
+            }));
+        }
     }
 
     if run.insecure {
