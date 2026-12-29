@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use rbuild_build::{build, parse_size, BuildOptions, Cache, DefaultNetwork, SecretSource};
 use rbuild_image::push::{credentials_from_docker_config, push, registry_of, Credentials};
 use rbuild_runtime::{
-    self as runtime, Container, CreateOptions, ExecOptions, Network, Status, Store,
+    self as runtime, Container, CreateOptions, ExecOptions, LimitOptions, Network, Status, Store,
 };
 
 /// Build OCI images from Dockerfiles, without Docker.
@@ -221,6 +221,27 @@ struct RunArgs {
     /// Publish every exposed port on a random host port
     #[arg(short = 'P', long)]
     publish_all: bool,
+    /// Memory limit, e.g. 512m
+    #[arg(short, long)]
+    memory: Option<String>,
+    /// Memory plus swap; -1 for unlimited swap
+    #[arg(long, allow_hyphen_values = true)]
+    memory_swap: Option<String>,
+    /// Soft memory limit
+    #[arg(long)]
+    memory_reservation: Option<String>,
+    /// Number of CPUs, e.g. 1.5
+    #[arg(long)]
+    cpus: Option<f64>,
+    /// Relative CPU weight
+    #[arg(short, long)]
+    cpu_shares: Option<u64>,
+    /// CPUs allowed, e.g. 0-2,4
+    #[arg(long)]
+    cpuset_cpus: Option<String>,
+    /// Maximum number of processes; -1 for unlimited
+    #[arg(long, allow_hyphen_values = true)]
+    pids_limit: Option<i64>,
     /// Image to use when the layout holds several
     #[arg(long)]
     tag: Option<String>,
@@ -323,6 +344,15 @@ async fn run_command(args: RunArgs) -> Result<()> {
         publish_all: args.publish_all,
         tty: args.tty,
         interactive: args.interactive,
+        limits: LimitOptions {
+            memory: args.memory,
+            memory_swap: args.memory_swap,
+            memory_reservation: args.memory_reservation,
+            cpus: args.cpus,
+            cpu_shares: args.cpu_shares,
+            cpuset_cpus: args.cpuset_cpus,
+            pids_limit: args.pids_limit,
+        },
         auto_remove: args.rm,
     };
     let id = runtime::create(&store, options).await?;

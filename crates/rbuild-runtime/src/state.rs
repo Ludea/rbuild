@@ -16,6 +16,8 @@ use rbuild_exec::{net, overlay};
 use rbuild_image::layout::sha256_hex;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::limits::Limits;
+
 /// Seconds since the Unix epoch.
 pub fn now() -> u64 {
     SystemTime::now()
@@ -92,6 +94,8 @@ pub struct ContainerConfig {
     /// `-i`: the container reads stdin.
     #[serde(default)]
     pub interactive: bool,
+    #[serde(default)]
+    pub limits: Limits,
     pub auto_remove: bool,
     pub created: u64,
 }
@@ -309,6 +313,7 @@ mod tests {
             ports: Vec::new(),
             tty: false,
             interactive: false,
+            limits: Limits::default(),
             auto_remove: false,
             created,
         }

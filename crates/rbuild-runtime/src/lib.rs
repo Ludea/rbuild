@@ -3,6 +3,7 @@
 //! waiting for it; its state is kept in files (see [`Store`]).
 
 mod image;
+mod limits;
 mod ports;
 mod state;
 mod supervise;
@@ -22,6 +23,7 @@ use rbuild_build::resolve_user;
 use rbuild_exec::run::{self, send_signal, ExecSpec};
 use serde_json::Value;
 
+pub use limits::{LimitOptions, Limits};
 pub use state::{
     Container, ContainerConfig, Network, PortBinding, Protocol, RunState, Status, Store, Volume,
 };
@@ -52,6 +54,7 @@ pub struct CreateOptions {
     pub publish_all: bool,
     pub tty: bool,
     pub interactive: bool,
+    pub limits: LimitOptions,
     pub auto_remove: bool,
 }
 
@@ -120,6 +123,7 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
             bail!("the name {name:?} is already in use");
         }
     }
+    let limits = options.limits.resolve()?;
     let image = image::prepare(store, &options.image, options.tag.as_deref()).await?;
     let config = &image.config["config"];
 
@@ -202,6 +206,7 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
         ports,
         tty: options.tty,
         interactive: options.interactive,
+        limits,
         auto_remove: options.auto_remove,
         created: state::now(),
     })?;

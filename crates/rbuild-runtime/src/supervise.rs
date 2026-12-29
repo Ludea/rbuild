@@ -134,7 +134,14 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
         terminal: config.tty,
         stdin: config.interactive,
     };
-    let mut running = start_in_bundle(&bundle, &runtime, &config.id, &spec, io)?;
+    let mut running = start_in_bundle(
+        &bundle,
+        &runtime,
+        &config.id,
+        &spec,
+        io,
+        &config.limits.resources(),
+    )?;
 
     // The proxy threads start after libcontainer has forked.
     state.ports = listeners.iter().map(|(port, _)| *port).collect();

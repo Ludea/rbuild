@@ -29,7 +29,7 @@ use crate::{
 
 /// Build config.json from oci-spec's default runtime spec, patched via JSON
 /// so we only depend on the serialized field names.
-fn spec_json(run: &RunSpec, terminal: bool) -> Result<Value> {
+fn spec_json(run: &RunSpec, terminal: bool, resources: &Value) -> Result<Value> {
     let mut spec = serde_json::to_value(oci_spec::runtime::Spec::default())?;
 
     spec["root"] = json!({ "path": "rootfs", "readonly": false });
@@ -86,6 +86,13 @@ fn spec_json(run: &RunSpec, terminal: bool) -> Result<Value> {
     if let Some(entry) = network_namespace {
         if let Some(ns) = spec["linux"]["namespaces"].as_array_mut() {
             ns.push(entry);
+        }
+    }
+
+    // Added next to the default device rules.
+    if let Some(resources) = resources.as_object() {
+        for (name, limits) in resources {
+            spec["linux"]["resources"][name] = limits.clone();
         }
     }
 
@@ -256,6 +263,7 @@ pub fn start_in_bundle(
     id: &str,
     run: &RunSpec,
     io: Io,
+    resources: &Value,
 ) -> Result<Running> {
     // Mount point for the resolv.conf bind mount.
     let resolv = bundle.join("rootfs/etc/resolv.conf");
@@ -266,7 +274,7 @@ pub fn start_in_bundle(
 
     fs::write(
         bundle.join("config.json"),
-        serde_json::to_vec_pretty(&spec_json(run, io.terminal)?)?,
+        serde_json::to_vec_pretty(&spec_json(run, io.terminal, resources)?)?,
     )?;
     fs::create_dir_all(state_root)?;
 
@@ -303,7 +311,8 @@ pub fn run_in_bundle(bundle: &Path, state_root: &Path, id: &str, run: &RunSpec) 
         terminal: false,
         stdin: true,
     };
-    start_in_bundle(bundle, state_root, id, run, io)?.wait()
+    let running = start_in_bundle(bundle, state_root, id, run, io, &Value::Null)?;
+    running.wait()
 }
 
 /// A command to run in a running container.

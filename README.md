@@ -63,7 +63,8 @@ Options: `-d`, `-i`, `-t`, `--name`, `--rm`, `-p`, `-P`, `-e`, `-v [HOST|NAME:]C
 `rbuild` process waiting for it, and state lives in `--root` (default
 `$RBUILD_ROOT` or `/var/lib/rbuild-runtime`).
 
-Not there yet: resource limits.
+Resource limits (cgroups): `-m`, `--memory-swap`, `--memory-reservation`, `--cpus`,
+`-c`, `--cpuset-cpus`, `--pids-limit`.
 
 `rbuild exec [-i] [-t] [-d] [-e] [-w] [-u] NAME CMD` runs a command in a running
 container. `-it` gives a terminal, for `run` and `exec`.
