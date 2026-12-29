@@ -531,11 +531,14 @@ struct BuildArgs {
     /// Dockerfile path
     #[arg(short, long, default_value = "Dockerfile")]
     file: PathBuf,
-    /// Output OCI layout directory
+    /// Write an OCI layout directory instead of storing a local image
     #[arg(short, long)]
-    out: PathBuf,
-    #[arg(short, long, default_value = "rbuild:latest")]
-    tag: String,
+    out: Option<PathBuf>,
+    /// Name of the image (repeatable)
+    #[arg(short, long)]
+    tag: Vec<String>,
+    #[command(flatten)]
+    root: RootArg,
     /// Build argument, KEY=VALUE (repeatable)
     #[arg(long = "build-arg", value_parser = parse_key_value)]
     build_args: Vec<(String, String)>,
@@ -737,8 +740,22 @@ async fn build_command(args: BuildArgs) -> Result<()> {
         allow_insecure,
         network: args.network,
     };
-    let digest = build(&dockerfile, &options, &args.out, &args.tag).await?;
-    println!("wrote {} ({digest})", args.out.display());
+    let layout_tag = args.tag.first().map_or("rbuild:latest", String::as_str);
+    if let Some(out) = &args.out {
+        let digest = build(&dockerfile, &options, out, layout_tag).await?;
+        println!("wrote {} ({digest})", out.display());
+        return Ok(());
+    }
+
+    // Like Docker: the image goes to the local images.
+    let store = args.root.open()?;
+    let layout = store.root().join(format!("build-{}", std::process::id()));
+    let loaded = match build(&dockerfile, &options, &layout, layout_tag).await {
+        Ok(_) => runtime::load_image(&store, &layout, &args.tag).await,
+        Err(e) => Err(e),
+    };
+    let _ = fs::remove_dir_all(&layout);
+    println!("sha256:{}", loaded?);
     Ok(())
 }
 

@@ -24,7 +24,7 @@ use rbuild_build::resolve_user;
 use rbuild_exec::run::{self, send_signal, ExecSpec};
 use serde_json::Value;
 
-pub use catalog::{pull_image, tag_image, ImageInfo};
+pub use catalog::{load_image, pull_image, tag_image, ImageInfo};
 pub use limits::{LimitOptions, Limits};
 pub use state::{
     Container, ContainerConfig, Network, PortBinding, Protocol, RunState, Status, Store, Volume,

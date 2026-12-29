@@ -21,12 +21,14 @@ rbuild cache prune --older-than 7d --max-size 10G  # clean the cache
 
 ## Commands
 
-### `rbuild build [CONTEXT] --out DIR [options]`
+### `rbuild build [CONTEXT] [options]`
+
+Without `--out`, the image is stored locally: `rbuild build -t app . && rbuild run app`.
 
 | Option | Meaning |
 | --- | --- |
 | `-f, --file` | Dockerfile (default `./Dockerfile`); `<file>.dockerignore` then `<context>/.dockerignore` are read |
-| `-o, --out` | output OCI layout directory |
+| `-o, --out` | write an OCI layout directory instead of a local image |
 | `-t, --tag` | name recorded in the layout (default `rbuild:latest`) |
 | `--build-arg K=V` | build argument (repeatable) |
 | `--target` | stage to build (default: the last one) |
