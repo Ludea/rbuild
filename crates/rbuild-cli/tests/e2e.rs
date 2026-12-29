@@ -257,6 +257,10 @@ fn add_extracts_archives_and_chmod_is_symbolic() {
     let mut header = tar::Header::new_gnu();
     header.set_size(5);
     header.set_mode(0o644);
+    // `new_gnu` leaves these fields blank, which is not a valid number for `tar`.
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
     archive
         .append_data(&mut header, "pkg/data.txt", &b"inner"[..])
         .unwrap();
