@@ -3,6 +3,7 @@
 //! waiting for it; its state is kept in files (see [`Store`]).
 
 mod image;
+mod ports;
 mod state;
 mod supervise;
 mod volume;
@@ -20,7 +21,9 @@ use anyhow::{bail, Context, Result};
 use rbuild_exec::run::send_signal;
 use serde_json::Value;
 
-pub use state::{Container, ContainerConfig, Network, RunState, Status, Store, Volume};
+pub use state::{
+    Container, ContainerConfig, Network, PortBinding, Protocol, RunState, Status, Store, Volume,
+};
 pub use supervise::supervise;
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -42,6 +45,10 @@ pub struct CreateOptions {
     /// `TARGET` or `HOST_PATH|NAME:TARGET[:OPTIONS]`.
     pub volumes: Vec<String>,
     pub network: Network,
+    /// `[[IP:][HOST_PORT]:]CONTAINER_PORT[/PROTOCOL]`.
+    pub publish: Vec<String>,
+    /// Publish every port the image exposes on a random host port.
+    pub publish_all: bool,
     pub auto_remove: bool,
 }
 
@@ -131,6 +138,17 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
     if !cwd.starts_with('/') || cwd.split('/').any(|s| s == "..") {
         bail!("invalid working directory {cwd:?}");
     }
+    let mut publish = options.publish.clone();
+    if options.publish_all {
+        if let Some(exposed) = config["ExposedPorts"].as_object() {
+            publish.extend(exposed.keys().cloned());
+        }
+    }
+    let ports: Vec<PortBinding> = publish
+        .iter()
+        .map(|p| ports::parse(p))
+        .collect::<Result<Vec<_>>>()?
+        .concat();
     let specs = options
         .volumes
         .iter()
@@ -162,6 +180,7 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
             .unwrap_or_else(|| config["User"].as_str().unwrap_or("").to_owned()),
         volumes,
         network: options.network,
+        ports,
         auto_remove: options.auto_remove,
         created: state::now(),
     })?;

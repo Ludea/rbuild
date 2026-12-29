@@ -8,11 +8,12 @@ use rbuild_build::resolve_user;
 use rbuild_exec::{
     net::{self, BridgeNet},
     overlay::{self, Overlay},
-    run::{forward_signals, start_in_bundle},
+    run::{forward_signals, send_signal, start_in_bundle},
     step::{MountSpec, NetworkMode, RunSpec},
 };
 
 use crate::{
+    ports,
     state::{now, start_time, ContainerConfig, Network, RunState, Status, Store},
     volume::resolve_in_root,
 };
@@ -32,6 +33,7 @@ pub fn supervise(store: &Store, id: &str) -> Result<i32> {
     state.status = Status::Exited;
     state.pid = None;
     state.ip = None;
+    state.ports = Vec::new();
     state.finished = Some(now());
     match &result {
         Ok(code) => state.exit_code = Some(*code),
@@ -78,6 +80,19 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
         Network::Host => (NetworkMode::Host, None),
         Network::None => (NetworkMode::None, None),
     };
+    // Reserved before the container starts, so a taken port fails early.
+    let listeners = match (&bridge, config.network) {
+        (Some(_), _) => ports::bind(&config.ports)?,
+        (None, Network::Bridge) if !config.ports.is_empty() => {
+            bail!("publishing ports needs bridge networking (ip, and iptables or nft)")
+        }
+        _ => {
+            if !config.ports.is_empty() {
+                eprintln!("warning: published ports are discarded with this network");
+            }
+            Vec::new()
+        }
+    };
     let resolv_conf = match bridge {
         Some(_) => Some(net::container_resolv_conf(&dir)?),
         None => None,
@@ -115,6 +130,22 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
     let _ = fs::remove_dir_all(runtime.join(&config.id));
     forward_signals()?;
     let running = start_in_bundle(&bundle, &runtime, &config.id, &spec)?;
+
+    // The proxy threads start after libcontainer has forked.
+    state.ports = listeners.iter().map(|(port, _)| *port).collect();
+    let _published = match &bridge {
+        Some(bridge) if !listeners.is_empty() => {
+            match ports::forward(&config.id, listeners, bridge.address()) {
+                Ok(published) => Some(published),
+                Err(e) => {
+                    send_signal(running.pid(), true)?;
+                    running.wait()?;
+                    return Err(e);
+                }
+            }
+        }
+        _ => None,
+    };
 
     state.status = Status::Running;
     state.pid = Some(running.pid());

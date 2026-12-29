@@ -58,13 +58,16 @@ sudo rbuild rm -f web
 ```
 
 `run` takes an OCI layout directory or a registry reference, then an optional command.
-Options: `-d`, `--name`, `--rm`, `-e`, `-v [HOST|NAME:]CTR[:ro,nocopy]`, `-w`, `-u`, `--entrypoint`,
+Options: `-d`, `--name`, `--rm`, `-p`, `-P`, `-e`, `-v [HOST|NAME:]CTR[:ro,nocopy]`, `-w`, `-u`, `--entrypoint`,
 `--network bridge|host|none`, `--tag`. There is no daemon: each running container has one
 `rbuild` process waiting for it, and state lives in `--root` (default
 `$RBUILD_ROOT` or `/var/lib/rbuild-runtime`).
 
-Not there yet: `exec`, interactive terminals (`-it`), published ports (`-p`; reach a
-container from the host through its IP, shown by `ps`), resource limits.
+Not there yet: `exec`, interactive terminals (`-it`), resource limits.
+
+`-p` and `-P` publish ports (IPv4): a proxy holds the host port and serves local
+clients, `iptables`/`nft` rules forward external ones with their address.
+`rbuild port NAME` lists them.
 
 Volumes behave like Docker's: named and anonymous volumes (including the image's
 `VOLUME`s) start with the image's files; `--rm` and `rm -v` remove anonymous ones.

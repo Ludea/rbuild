@@ -67,6 +67,12 @@ enum Command {
         #[command(flatten)]
         root: RootArg,
     },
+    /// List the published ports of a container
+    Port {
+        container: String,
+        #[command(flatten)]
+        root: RootArg,
+    },
     /// Manage volumes
     Volume {
         #[command(subcommand)]
@@ -198,6 +204,12 @@ struct RunArgs {
     /// bridge (private network with NAT), host or none
     #[arg(long, default_value = "bridge", value_parser = parse_run_network)]
     network: Network,
+    /// [[IP:][HOST_PORT]:]CONTAINER_PORT[/tcp|udp] (repeatable)
+    #[arg(short, long)]
+    publish: Vec<String>,
+    /// Publish every exposed port on a random host port
+    #[arg(short = 'P', long)]
+    publish_all: bool,
     /// Image to use when the layout holds several
     #[arg(long)]
     tag: Option<String>,
@@ -240,6 +252,8 @@ async fn run_command(args: RunArgs) -> Result<()> {
         user: args.user,
         volumes: args.volume,
         network: args.network,
+        publish: args.publish,
+        publish_all: args.publish_all,
         auto_remove: args.rm,
     };
     let id = runtime::create(&store, options).await?;
@@ -294,6 +308,19 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+fn ports_text(container: &Container) -> String {
+    let ports = container.state.ports.iter().map(|p| {
+        format!(
+            "{}:{}->{}/{}",
+            p.host_ip,
+            p.host_port,
+            p.container_port,
+            p.protocol.name()
+        )
+    });
+    ports.collect::<Vec<_>>().join(", ")
+}
+
 fn print_containers(containers: &[Container], quiet: bool) {
     if quiet {
         for c in containers {
@@ -302,8 +329,8 @@ fn print_containers(containers: &[Container], quiet: bool) {
         return;
     }
     println!(
-        "{:<12}  {:<28}  {:<22}  {:<15}  {:<28}  {:<15}  NAMES",
-        "CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "IP"
+        "{:<12}  {:<28}  {:<22}  {:<15}  {:<28}  {:<15}  {:<28}  NAMES",
+        "CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "IP", "PORTS"
     );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -311,13 +338,14 @@ fn print_containers(containers: &[Container], quiet: bool) {
     for c in containers {
         let command = format!("\"{}\"", truncate(&c.config.args.join(" "), 20));
         println!(
-            "{:<12}  {:<28}  {:<22}  {:<15}  {:<28}  {:<15}  {}",
+            "{:<12}  {:<28}  {:<22}  {:<15}  {:<28}  {:<15}  {:<28}  {}",
             c.config.id,
             truncate(&c.config.image, 28),
             command,
             format!("{} ago", elapsed(c.config.created, now)),
             status_text(c, now),
             c.state.ip.as_deref().unwrap_or(""),
+            ports_text(c),
             c.config.name
         );
     }
@@ -557,6 +585,7 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "rm",
         "logs",
         "volume",
+        "port",
         "__supervise",
         "help",
         "-h",
@@ -635,6 +664,18 @@ async fn main() -> Result<()> {
                 let id = store.find(&reference)?.config.id;
                 runtime::remove(&store, &id, force, volumes)?;
                 println!("{reference}");
+            }
+            Ok(())
+        }
+        Command::Port { container, root } => {
+            for p in root.open()?.find(&container)?.state.ports {
+                println!(
+                    "{}/{} -> {}:{}",
+                    p.container_port,
+                    p.protocol.name(),
+                    p.host_ip,
+                    p.host_port
+                );
             }
             Ok(())
         }

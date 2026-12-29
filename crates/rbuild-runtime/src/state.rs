@@ -5,13 +5,14 @@
 
 use std::{
     fs,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Context, Result};
-use rbuild_exec::overlay;
+use rbuild_exec::{net, overlay};
 use rbuild_image::layout::sha256_hex;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -43,6 +44,31 @@ pub struct Volume {
     pub anonymous: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+impl Protocol {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortBinding {
+    pub host_ip: Ipv4Addr,
+    /// 0 in a configuration: chosen at each start.
+    pub host_port: u16,
+    pub container_port: u16,
+    pub protocol: Protocol,
+}
+
 /// Fixed when the container is created.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerConfig {
@@ -58,6 +84,8 @@ pub struct ContainerConfig {
     pub user: String,
     pub volumes: Vec<Volume>,
     pub network: Network,
+    #[serde(default)]
+    pub ports: Vec<PortBinding>,
     pub auto_remove: bool,
     pub created: u64,
 }
@@ -79,6 +107,9 @@ pub struct RunState {
     /// The rbuild process waiting for it: pid and start time (guards against pid reuse).
     pub supervisor: Option<(u32, u64)>,
     pub ip: Option<String>,
+    /// The published ports, while running.
+    #[serde(default)]
+    pub ports: Vec<PortBinding>,
     pub exit_code: Option<i32>,
     pub started: Option<u64>,
     pub finished: Option<u64>,
@@ -193,6 +224,7 @@ impl Store {
                 state.status = Status::Exited;
                 state.pid = None;
                 state.ip = None;
+                state.ports = Vec::new();
                 state.error = Some("the rbuild process supervising it was killed".to_owned());
             }
         }
@@ -235,6 +267,10 @@ impl Store {
 
     pub(crate) fn delete(&self, id: &str) -> Result<()> {
         let dir = self.container_dir(id);
+        // Rules are left behind if its supervisor was killed.
+        if self.load(id).is_ok_and(|c| !c.config.ports.is_empty()) {
+            net::unpublish(id);
+        }
         // Still mounted if its supervisor was killed.
         overlay::detach(&dir.join("bundle/rootfs"));
         let _ = fs::remove_dir_all(self.runtime_dir().join(id));
@@ -264,6 +300,7 @@ mod tests {
             user: String::new(),
             volumes: Vec::new(),
             network: Network::Host,
+            ports: Vec::new(),
             auto_remove: false,
             created,
         }
