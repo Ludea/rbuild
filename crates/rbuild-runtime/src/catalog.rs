@@ -1,1028 +1,209 @@
-use std::{
-    collections::BTreeMap,
-    ffi::OsString,
-    fs,
-    io::IsTerminal,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+//! The local images and their names: `images`, `pull`, `tag` and `rmi`.
+
+use std::{fs, path::Path};
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
-use rbuild_build::{build, parse_size, BuildOptions, Cache, DefaultNetwork, SecretSource};
-use rbuild_image::push::{credentials_from_docker_config, push, registry_of, Credentials};
-use rbuild_runtime::{
-    self as runtime, Container, CreateOptions, ExecOptions, ImageInfo, LimitOptions, Network,
-    Status, Store,
-};
+use rbuild_image::layout::sha256_hex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-/// Build OCI images from Dockerfiles, without Docker.
-/// Builds require root (overlayfs + libcontainer).
-#[derive(Parser)]
-#[command(name = "rbuild", version)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
+use crate::{image, state::Store};
+
+/// One file per name, so that concurrent commands do not overwrite each other.
+#[derive(Serialize, Deserialize)]
+struct Tag {
+    name: String,
+    id: String,
 }
 
-#[derive(Subcommand)]
-enum Command {
-    /// Build an image from a Dockerfile (the default: `rbuild .` is `rbuild build .`)
-    Build(BuildArgs),
-    /// Create and start a container from an image
-    Run(RunArgs),
-    /// List containers (running ones, or all with -a)
-    Ps {
-        #[arg(short, long)]
-        all: bool,
-        /// Print only the container ids
-        #[arg(short, long)]
-        quiet: bool,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Stop running containers (SIGTERM, then SIGKILL)
-    Stop {
-        #[arg(required = true)]
-        containers: Vec<String>,
-        /// Seconds to wait before SIGKILL
-        #[arg(short = 't', long, default_value_t = 10)]
-        time: u64,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Start stopped containers, with the files they had
-    Start {
-        #[arg(required = true)]
-        containers: Vec<String>,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Remove containers
-    Rm {
-        #[arg(required = true)]
-        containers: Vec<String>,
-        /// Kill running containers first
-        #[arg(short, long)]
-        force: bool,
-        /// Also remove their anonymous volumes
-        #[arg(short, long)]
-        volumes: bool,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// List local images
-    Images {
-        /// Print only the image ids
-        #[arg(short, long)]
-        quiet: bool,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Download an image from a registry
-    Pull {
-        reference: String,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Name a local image, a layout directory or a registry image
-    Tag {
-        source: String,
-        target: String,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Remove images
-    Rmi {
-        #[arg(required = true)]
-        images: Vec<String>,
-        #[arg(short, long)]
-        force: bool,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Run a command in a running container
-    Exec(ExecArgs),
-    /// List the published ports of a container
-    Port {
-        container: String,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Manage volumes
-    Volume {
-        #[command(subcommand)]
-        action: VolumeCommand,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Print the output of a detached container
-    Logs {
-        container: String,
-        /// Keep printing until the container stops
-        #[arg(short, long)]
-        follow: bool,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Internal: the process waiting for a detached container
-    #[command(name = "__supervise", hide = true)]
-    Supervise {
-        id: String,
-        #[command(flatten)]
-        root: RootArg,
-    },
-    /// Push an image built by rbuild to a registry
-    Push {
-        /// OCI layout directory written by `rbuild --out`
-        layout: PathBuf,
-        /// Destination, e.g. ghcr.io/me/app:1.0
-        reference: String,
-        /// Image to push when the layout holds several (its `--tag` at build time)
-        #[arg(long)]
-        tag: Option<String>,
-        /// Registry user (default: $RBUILD_REGISTRY_USERNAME, else `docker login` config)
-        #[arg(long)]
-        username: Option<String>,
-        /// Read the registry password from stdin (default: $RBUILD_REGISTRY_PASSWORD)
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    /// Inspect or clean the build cache
-    Cache {
-        #[command(subcommand)]
-        action: CacheCommand,
-    },
+pub struct ImageInfo {
+    pub id: String,
+    pub tags: Vec<String>,
+    /// From the image configuration, when it says.
+    pub created: Option<String>,
+    /// Unpacked size in bytes.
+    pub size: u64,
 }
 
-#[derive(Subcommand)]
-enum VolumeCommand {
-    /// Create a volume
-    Create { name: String },
-    /// List volumes
-    Ls,
-    /// Remove unused volumes
-    Rm {
-        #[arg(required = true)]
-        names: Vec<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum CacheCommand {
-    /// Remove old cache entries
-    Prune {
-        /// Cache directory (default: ~/.cache/rbuild)
-        #[arg(long)]
-        cache_dir: Option<PathBuf>,
-        /// Remove entries unused for this long (e.g. 7d, 12h, 30m)
-        #[arg(long)]
-        older_than: Option<String>,
-        /// Then remove least recently used entries until the cache fits (e.g. 10G)
-        #[arg(long)]
-        max_size: Option<String>,
-        /// Remove everything, including the persistent cache mounts
-        #[arg(long)]
-        all: bool,
-    },
-    /// Show the number of entries and the size of the cache
-    Size {
-        #[arg(long)]
-        cache_dir: Option<PathBuf>,
-    },
-}
-
-#[derive(Args)]
-struct RootArg {
-    /// Runtime directory (default: $RBUILD_ROOT, else /var/lib/rbuild-runtime)
-    #[arg(long = "root")]
-    root: Option<PathBuf>,
-}
-
-impl RootArg {
-    fn open(&self) -> Result<Store> {
-        let dir = self
-            .root
-            .clone()
-            .or_else(|| std::env::var_os("RBUILD_ROOT").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("/var/lib/rbuild-runtime"));
-        Store::open(&dir)
-    }
-}
-
-#[derive(Args)]
-struct RunArgs {
-    /// OCI layout directory (`rbuild build --out`) or registry reference
-    image: String,
-    /// Command and arguments, replacing the image's CMD
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    args: Vec<String>,
-    /// Run in the background and print the container id
-    #[arg(short, long)]
-    detach: bool,
-    /// Keep stdin open
-    #[arg(short, long)]
-    interactive: bool,
-    /// Allocate a pseudoterminal
-    #[arg(short, long)]
-    tty: bool,
-    #[arg(long)]
-    name: Option<String>,
-    /// Remove the container when it exits
-    #[arg(long)]
-    rm: bool,
-    /// KEY=VALUE, or KEY to pass the host's value (repeatable)
-    #[arg(short, long = "env")]
-    env: Vec<String>,
-    /// [HOST_PATH|NAME:]CONTAINER_PATH[:ro] (repeatable)
-    #[arg(short, long = "volume")]
-    volume: Vec<String>,
-    #[arg(short, long)]
-    workdir: Option<String>,
-    #[arg(short, long)]
-    user: Option<String>,
-    #[arg(long)]
-    entrypoint: Option<String>,
-    /// bridge (private network with NAT), host or none
-    #[arg(long, default_value = "bridge", value_parser = parse_run_network)]
-    network: Network,
-    /// [[IP:][HOST_PORT]:]CONTAINER_PORT[/tcp|udp] (repeatable)
-    #[arg(short, long)]
-    publish: Vec<String>,
-    /// Publish every exposed port on a random host port
-    #[arg(short = 'P', long)]
-    publish_all: bool,
-    /// Memory limit, e.g. 512m
-    #[arg(short, long)]
-    memory: Option<String>,
-    /// Memory plus swap; -1 for unlimited swap
-    #[arg(long, allow_hyphen_values = true)]
-    memory_swap: Option<String>,
-    /// Soft memory limit
-    #[arg(long)]
-    memory_reservation: Option<String>,
-    /// Number of CPUs, e.g. 1.5
-    #[arg(long)]
-    cpus: Option<f64>,
-    /// Relative CPU weight
-    #[arg(short, long)]
-    cpu_shares: Option<u64>,
-    /// CPUs allowed, e.g. 0-2,4
-    #[arg(long)]
-    cpuset_cpus: Option<String>,
-    /// Maximum number of processes; -1 for unlimited
-    #[arg(long, allow_hyphen_values = true)]
-    pids_limit: Option<i64>,
-    /// Image to use when the layout holds several
-    #[arg(long)]
-    tag: Option<String>,
-    #[command(flatten)]
-    root: RootArg,
-}
-
-#[derive(clap::Args)]
-struct ExecArgs {
-    /// Keep stdin open
-    #[arg(short, long)]
-    interactive: bool,
-    /// Allocate a pseudoterminal
-    #[arg(short, long)]
-    tty: bool,
-    /// Run in the background
-    #[arg(short, long)]
-    detach: bool,
-    /// KEY=VALUE, or KEY to pass the host's value (repeatable)
-    #[arg(short, long = "env")]
-    env: Vec<String>,
-    #[arg(short, long)]
-    workdir: Option<String>,
-    #[arg(short, long)]
-    user: Option<String>,
-    #[command(flatten)]
-    root: RootArg,
-    container: String,
-    /// Command and arguments
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-    args: Vec<String>,
-}
-
-/// Docker's check for `-it` with a redirected stdin.
-fn require_terminal(interactive: bool, tty: bool) -> Result<()> {
-    if interactive && tty && !std::io::stdin().is_terminal() {
-        anyhow::bail!("the input device is not a TTY");
-    }
-    Ok(())
-}
-
-fn exec_command(args: ExecArgs) -> Result<()> {
-    if !args.detach {
-        require_terminal(args.interactive, args.tty)?;
-    }
-    let store = args.root.open()?;
-    let id = store.find(&args.container)?.config.id;
-    let options = ExecOptions {
-        args: args.args,
-        env: args.env,
-        workdir: args.workdir,
-        user: args.user,
-        tty: args.tty,
-        interactive: args.interactive,
-        detach: args.detach,
-    };
-    let code = runtime::exec(&store, &id, options)?;
-    std::process::exit(code)
-}
-
-fn parse_run_network(s: &str) -> Result<Network, String> {
-    match s {
-        "bridge" => Ok(Network::Bridge),
-        "host" => Ok(Network::Host),
-        "none" => Ok(Network::None),
-        other => Err(format!(
-            "unknown network {other:?}: use bridge, host or none"
-        )),
-    }
-}
-
-/// The command that supervises a detached container: this binary.
-fn supervisor_command(store: &Store, id: &str) -> Result<std::process::Command> {
-    let mut command = std::process::Command::new(std::env::current_exe()?);
-    command
-        .arg("__supervise")
-        .arg(id)
-        .arg("--root")
-        .arg(store.root());
-    Ok(command)
-}
-
-async fn run_command(args: RunArgs) -> Result<()> {
-    if !args.detach {
-        require_terminal(args.interactive, args.tty)?;
-    }
-    let store = args.root.open()?;
-    let options = CreateOptions {
-        image: args.image,
-        tag: args.tag,
-        name: args.name,
-        args: args.args,
-        entrypoint: args.entrypoint,
-        env: args.env,
-        workdir: args.workdir,
-        user: args.user,
-        volumes: args.volume,
-        network: args.network,
-        publish: args.publish,
-        publish_all: args.publish_all,
-        tty: args.tty,
-        interactive: args.interactive,
-        limits: LimitOptions {
-            memory: args.memory,
-            memory_swap: args.memory_swap,
-            memory_reservation: args.memory_reservation,
-            cpus: args.cpus,
-            cpu_shares: args.cpu_shares,
-            cpuset_cpus: args.cpuset_cpus,
-            pids_limit: args.pids_limit,
-        },
-        auto_remove: args.rm,
-    };
-    let id = runtime::create(&store, options).await?;
-
-    if args.detach {
-        runtime::start_detached(&store, &id, supervisor_command(&store, &id)?)?;
-        println!("{id}");
-        return Ok(());
-    }
-    // In the foreground this process supervises the container and exits like it.
-    let code = runtime::supervise(&store, &id)?;
-    std::process::exit(code)
-}
-
-fn plural(n: u64, unit: &str) -> String {
-    if n == 1 {
-        format!("1 {unit}")
+/// `alpine` and `docker.io/library/alpine:latest` are the same name.
+fn normalize(reference: &str) -> String {
+    let name = reference.strip_prefix("docker.io/").unwrap_or(reference);
+    let name = name.strip_prefix("library/").unwrap_or(name);
+    let last = name.rsplit('/').next().unwrap_or(name);
+    if name.contains('@') || last.contains(':') {
+        name.to_owned()
     } else {
-        format!("{n} {unit}s")
+        format!("{name}:latest")
     }
 }
 
-fn elapsed(since: u64, now: u64) -> String {
-    match now.saturating_sub(since) {
-        s if s < 60 => plural(s, "second"),
-        s if s < 3600 => plural(s / 60, "minute"),
-        s if s < 86_400 => plural(s / 3600, "hour"),
-        s => plural(s / 86_400, "day"),
+fn tree_size(path: &Path) -> u64 {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !metadata.is_dir() {
+        return metadata.len();
     }
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries.flatten().map(|e| tree_size(&e.path())).sum()
 }
 
-fn status_text(container: &Container, now: u64) -> String {
-    let state = &container.state;
-    match state.status {
-        Status::Created => "Created".to_owned(),
-        Status::Running => format!("Up {}", elapsed(state.started.unwrap_or(now), now)),
-        Status::Exited => format!(
-            "Exited ({}) {} ago",
-            state.exit_code.map_or("?".to_owned(), |c| c.to_string()),
-            elapsed(state.finished.unwrap_or(now), now)
-        ),
+impl Store {
+    fn tag_file(&self, name: &str) -> std::path::PathBuf {
+        self.root().join("tags").join(sha256_hex(name.as_bytes()))
     }
-}
 
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_owned()
-    } else {
-        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
-/// Decimal units, like Docker.
-fn size_text(bytes: u64) -> String {
-    match bytes {
-        b if b < 1_000 => format!("{b}B"),
-        b if b < 1_000_000 => format!("{:.1}kB", b as f64 / 1e3),
-        b if b < 1_000_000_000 => format!("{:.1}MB", b as f64 / 1e6),
-        b => format!("{:.2}GB", b as f64 / 1e9),
-    }
-}
-
-fn print_images(images: &[ImageInfo], quiet: bool) {
-    if !quiet {
-        println!(
-            "{:<40}  {:<20}  {:<12}  {:<10}  SIZE",
-            "REPOSITORY", "TAG", "IMAGE ID", "CREATED"
-        );
-    }
-    for image in images {
-        let id = image.id.get(..12).unwrap_or(&image.id);
-        if quiet {
-            println!("{id}");
-            continue;
+    fn tags(&self) -> Result<Vec<Tag>> {
+        let mut tags = Vec::new();
+        for entry in fs::read_dir(self.root().join("tags"))? {
+            // A file being written or removed concurrently is skipped.
+            let Ok(bytes) = fs::read(entry?.path()) else {
+                continue;
+            };
+            if let Ok(tag) = serde_json::from_slice::<Tag>(&bytes) {
+                tags.push(tag);
+            }
         }
-        let created = image.created.as_deref().and_then(|c| c.get(..10));
-        let mut names: Vec<(&str, &str)> = image
-            .tags
-            .iter()
-            .map(|t| t.rsplit_once(':').unwrap_or((t, "<none>")))
+        tags.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(tags)
+    }
+
+    pub(crate) fn set_tag(&self, reference: &str, id: &str) -> Result<()> {
+        let tag = Tag {
+            name: normalize(reference),
+            id: id.to_owned(),
+        };
+        let file = self.tag_file(&tag.name);
+        let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec(&tag)?)?;
+        fs::rename(&tmp, &file).with_context(|| format!("cannot tag {}", tag.name))
+    }
+
+    fn image_ids(&self) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(self.root().join("images"))? {
+            let id = entry?.file_name().to_string_lossy().into_owned();
+            if !id.starts_with('.') && self.image_dir(&id).join("config.json").is_file() {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// The id of a local image, from its name or an unambiguous id prefix.
+    pub(crate) fn resolve_image(&self, reference: &str) -> Result<Option<String>> {
+        let name = normalize(reference);
+        if let Some(tag) = self.tags()?.into_iter().find(|t| t.name == name) {
+            return Ok(Some(tag.id));
+        }
+        let prefix = reference.strip_prefix("sha256:").unwrap_or(reference);
+        if prefix.len() < 4 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let mut matches = self.image_ids()?;
+        matches.retain(|id| id.starts_with(prefix));
+        if matches.len() > 1 {
+            bail!("{reference:?} matches several images");
+        }
+        Ok(matches.pop())
+    }
+
+    pub(crate) fn image_config(&self, id: &str) -> Result<Value> {
+        let path = self.image_dir(id).join("config.json");
+        let bytes = fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("invalid {}", path.display()))
+    }
+
+    pub fn images(&self) -> Result<Vec<ImageInfo>> {
+        let tags = self.tags()?;
+        self.image_ids()?
+            .into_iter()
+            .map(|id| {
+                let config = self.image_config(&id)?;
+                Ok(ImageInfo {
+                    tags: tags
+                        .iter()
+                        .filter(|t| t.id == id)
+                        .map(|t| t.name.clone())
+                        .collect(),
+                    created: config["created"].as_str().map(String::from),
+                    size: tree_size(&self.image_dir(&id).join("rootfs")),
+                    id,
+                })
+            })
+            .collect()
+    }
+
+    /// Remove a name, and the image once it has none left. Returns what was done.
+    pub fn remove_image(&self, reference: &str, force: bool) -> Result<Vec<String>> {
+        let id = self
+            .resolve_image(reference)?
+            .with_context(|| format!("no such image: {reference}"))?;
+        let name = normalize(reference);
+        let names: Vec<String> = self
+            .tags()?
+            .into_iter()
+            .filter(|t| t.id == id)
+            .map(|t| t.name)
             .collect();
-        if names.is_empty() {
-            names.push(("<none>", "<none>"));
+        let by_name = names.contains(&name);
+        if !by_name && names.len() > 1 && !force {
+            bail!("image {reference} has several names: use --force");
         }
-        for (repository, tag) in names {
-            println!(
-                "{repository:<40}  {tag:<20}  {id:<12}  {:<10}  {}",
-                created.unwrap_or(""),
-                size_text(image.size)
-            );
+        let last = !by_name || names.len() == 1;
+        let used = self.list()?.iter().any(|c| c.config.image_id == id);
+        // Like Docker, --force does not delete the files under a container.
+        if last && used && !force {
+            bail!("image {reference} is used by a container");
         }
+
+        let mut done = Vec::new();
+        for tag in names.iter().filter(|n| !by_name || **n == name) {
+            fs::remove_file(self.tag_file(tag))?;
+            done.push(format!("Untagged: {tag}"));
+        }
+        if last && !used {
+            fs::remove_dir_all(self.image_dir(&id))?;
+            done.push(format!("Deleted: sha256:{id}"));
+        }
+        Ok(done)
     }
 }
 
-fn ports_text(container: &Container) -> String {
-    let ports = container.state.ports.iter().map(|p| {
-        format!(
-            "{}:{}->{}/{}",
-            p.host_ip,
-            p.host_port,
-            p.container_port,
-            p.protocol.name()
-        )
-    });
-    ports.collect::<Vec<_>>().join(", ")
+/// Download an image, even if the name already exists locally. Returns its id.
+pub async fn pull_image(store: &Store, reference: &str) -> Result<String> {
+    Ok(image::fetch(store, reference).await?.id)
 }
 
-fn print_containers(containers: &[Container], quiet: bool) {
-    if quiet {
-        for c in containers {
-            println!("{}", c.config.id);
-        }
-        return;
+/// Add the image of an OCI layout directory to the local images. Returns its id.
+pub async fn load_image(store: &Store, layout: &Path, names: &[String]) -> Result<String> {
+    let layout = layout.to_str().context("the layout path is not UTF-8")?;
+    let image = image::prepare(store, layout, None).await?;
+    for name in names {
+        store.set_tag(name, &image.id)?;
     }
-    println!(
-        "{:<12}  {:<28}  {:<22}  {:<15}  {:<28}  {:<15}  {:<28}  NAMES",
-        "CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "IP", "PORTS"
-    );
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    for c in containers {
-        let command = format!("\"{}\"", truncate(&c.config.args.join(" "), 20));
-        println!(
-            "{:<12}  {:<28}  {:<22}  {:<15}  {:<28}  {:<15}  {:<28}  {}",
-            c.config.id,
-            truncate(&c.config.image, 28),
-            command,
-            format!("{} ago", elapsed(c.config.created, now)),
-            status_text(c, now),
-            c.state.ip.as_deref().unwrap_or(""),
-            ports_text(c),
-            c.config.name
-        );
-    }
+    Ok(image.id)
 }
 
-#[derive(Args)]
-struct BuildArgs {
-    /// Build context directory
-    #[arg(default_value = ".")]
-    context: PathBuf,
-    /// Dockerfile path
-    #[arg(short, long, default_value = "Dockerfile")]
-    file: PathBuf,
-    /// Write an OCI layout directory instead of storing a local image
-    #[arg(short, long)]
-    out: Option<PathBuf>,
-    /// Name of the image (repeatable)
-    #[arg(short, long)]
-    tag: Vec<String>,
-    #[command(flatten)]
-    root: RootArg,
-    /// Build argument, KEY=VALUE (repeatable)
-    #[arg(long = "build-arg", value_parser = parse_key_value)]
-    build_args: Vec<(String, String)>,
-    /// Stage to build (last stage by default)
-    #[arg(long)]
-    target: Option<String>,
-    /// Target platform, os/arch[/variant] (default: the host's)
-    #[arg(long)]
-    platform: Option<String>,
-    /// Secret for RUN --mount=type=secret: id=NAME,src=FILE or id=NAME,env=VAR (repeatable)
-    #[arg(long, value_parser = parse_secret)]
-    secret: Vec<(String, SecretSource)>,
-    /// SSH agent for RUN --mount=type=ssh: `default` ($SSH_AUTH_SOCK) or a socket path
-    #[arg(long)]
-    ssh: Option<String>,
-    /// Entitlement: security.insecure or network.host (repeatable)
-    #[arg(long)]
-    allow: Vec<String>,
-    /// Scratch directory, removed after the build
-    #[arg(long, default_value = "/var/lib/rbuild")]
-    work: PathBuf,
-    /// Network of RUN steps: `bridge` (private network with NAT) or `host`
-    #[arg(long, default_value = "bridge", value_parser = parse_network)]
-    network: DefaultNetwork,
-    /// Directory of the layer cache (default: ~/.cache/rbuild)
-    #[arg(long)]
-    cache_dir: Option<PathBuf>,
-    /// Disable the build cache
-    #[arg(long)]
-    no_cache: bool,
-    /// Do not print the executed instructions
-    #[arg(short, long)]
-    quiet: bool,
-}
-
-fn parse_key_value(s: &str) -> Result<(String, String), String> {
-    s.split_once('=')
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
-}
-
-fn parse_network(s: &str) -> Result<DefaultNetwork, String> {
-    match s {
-        "bridge" => Ok(DefaultNetwork::Bridge),
-        "host" => Ok(DefaultNetwork::Host),
-        other => Err(format!("unknown network {other:?}: use bridge or host")),
-    }
-}
-
-fn parse_secret(s: &str) -> Result<(String, SecretSource), String> {
-    let (mut id, mut src, mut env) = (None, None, None);
-    for field in s.split(',') {
-        match field.split_once('=') {
-            Some(("id", v)) => id = Some(v.to_owned()),
-            Some(("src" | "source", v)) => src = Some(PathBuf::from(v)),
-            Some(("env", v)) => env = Some(v.to_owned()),
-            _ => return Err(format!("invalid --secret field {field:?}")),
-        }
-    }
-    let id = id.ok_or_else(|| "--secret requires id=NAME".to_owned())?;
-    let source = match (src, env) {
-        (Some(path), None) => SecretSource::File(path),
-        (None, Some(var)) => SecretSource::Env(var),
-        // Like BuildKit: without src or env, the value comes from $ID.
-        (None, None) => SecretSource::Env(id.clone()),
-        (Some(_), Some(_)) => return Err("--secret takes either src= or env=, not both".to_owned()),
-    };
-    Ok((id, source))
-}
-
-fn default_cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(|| PathBuf::from("/var/cache"))
-        .join("rbuild")
-}
-
-/// `30m`, `12h`, `7d`, `2w`, `45s`.
-fn parse_age(s: &str) -> Result<Duration> {
-    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let (number, unit) = s.split_at(split);
-    let n: u64 = number
-        .parse()
-        .with_context(|| format!("invalid duration {s:?}"))?;
-    let seconds = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 604_800,
-        _ => bail!("invalid duration {s:?}: use s, m, h, d or w"),
-    };
-    Ok(Duration::from_secs(n * seconds))
-}
-
-/// `<Dockerfile>.dockerignore` next to the Dockerfile wins over `<context>/.dockerignore`.
-fn read_dockerignore(dockerfile: &Path, context: &Path) -> Option<String> {
-    let mut specific = dockerfile.as_os_str().to_owned();
-    specific.push(".dockerignore");
-    fs::read_to_string(PathBuf::from(specific))
-        .ok()
-        .or_else(|| fs::read_to_string(context.join(".dockerignore")).ok())
-}
-
-fn resolve_ssh(value: Option<&str>) -> Result<Option<PathBuf>> {
-    match value {
-        None => Ok(None),
-        Some("default") => std::env::var_os("SSH_AUTH_SOCK")
-            .map(PathBuf::from)
-            .map(Some)
-            .context("--ssh default: SSH_AUTH_SOCK is not set"),
-        Some(other) => Ok(Some(PathBuf::from(
-            other.strip_prefix("default=").unwrap_or(other),
-        ))),
-    }
-}
-
-/// Explicit credentials (flags, then environment), else the `docker login` config.
-fn registry_credentials(
-    reference: &str,
-    username: Option<String>,
-    password_stdin: bool,
-) -> Result<Option<Credentials>> {
-    let username = username.or_else(|| std::env::var("RBUILD_REGISTRY_USERNAME").ok());
-    let Some(username) = username else {
-        return Ok(credentials_from_docker_config(&registry_of(reference)?));
-    };
-    let password = if password_stdin {
-        std::io::read_to_string(std::io::stdin())?
-            .trim_end()
-            .to_owned()
-    } else {
-        std::env::var("RBUILD_REGISTRY_PASSWORD")
-            .context("a username needs a password: --password-stdin or $RBUILD_REGISTRY_PASSWORD")?
-    };
-    Ok(Some(Credentials { username, password }))
-}
-
-fn cache_command(action: CacheCommand) -> Result<()> {
-    match action {
-        CacheCommand::Prune {
-            cache_dir,
-            older_than,
-            max_size,
-            all,
-        } => {
-            let cache = Cache::open(&cache_dir.unwrap_or_else(default_cache_dir))?;
-            let report = cache.prune(
-                older_than.as_deref().map(parse_age).transpose()?,
-                max_size.as_deref().map(parse_size).transpose()?,
-                all,
-            )?;
-            println!(
-                "removed {} entries, freed {} bytes",
-                report.removed_entries, report.freed_bytes
-            );
-        }
-        CacheCommand::Size { cache_dir } => {
-            let cache = Cache::open(&cache_dir.unwrap_or_else(default_cache_dir))?;
-            let (entries, bytes) = cache.stats()?;
-            println!("{entries} entries, {bytes} bytes");
-        }
-    }
-    Ok(())
-}
-
-async fn build_command(args: BuildArgs) -> Result<()> {
-    let source = fs::read_to_string(&args.file)
-        .with_context(|| format!("cannot read {}", args.file.display()))?;
-    let dockerfile = rbuild_parser::parse(&source)
-        .with_context(|| format!("cannot parse {}", args.file.display()))?;
-
-    let mut allow_insecure = false;
-    for entitlement in &args.allow {
-        match entitlement.as_str() {
-            "security.insecure" => allow_insecure = true,
-            // The build already uses the host network.
-            "network.host" => {}
-            other => bail!("unknown entitlement {other:?}"),
-        }
-    }
-
-    let options = BuildOptions {
-        dockerignore: read_dockerignore(&args.file, &args.context),
-        context_dir: args.context,
-        build_args: args.build_args.into_iter().collect::<BTreeMap<_, _>>(),
-        target: args.target,
-        work_dir: args.work,
-        cache_dir: if args.no_cache {
-            None
-        } else {
-            Some(args.cache_dir.unwrap_or_else(default_cache_dir))
-        },
-        verbose: !args.quiet,
-        platform: args.platform,
-        secrets: args.secret.into_iter().collect(),
-        ssh_sock: resolve_ssh(args.ssh.as_deref())?,
-        allow_insecure,
-        network: args.network,
-    };
-    let layout_tag = args.tag.first().map_or("rbuild:latest", String::as_str);
-    if let Some(out) = &args.out {
-        let digest = build(&dockerfile, &options, out, layout_tag).await?;
-        println!("wrote {} ({digest})", out.display());
-        return Ok(());
-    }
-
-    // Like Docker: the image goes to the local images.
-    let store = args.root.open()?;
-    let layout = store.root().join(format!("build-{}", std::process::id()));
-    let loaded = match build(&dockerfile, &options, &layout, layout_tag).await {
-        Ok(_) => runtime::load_image(&store, &layout, &args.tag).await,
-        Err(e) => Err(e),
-    };
-    let _ = fs::remove_dir_all(&layout);
-    println!("sha256:{}", loaded?);
-    Ok(())
-}
-
-/// `rbuild . --out x` means `rbuild build . --out x`: when the first argument is
-/// not a subcommand (or a help/version flag), `build` is inserted. Doing it here
-/// keeps the parsing unambiguous (a positional context next to subcommands is not).
-fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
-    const KNOWN: &[&str] = &[
-        "build",
-        "push",
-        "cache",
-        "run",
-        "ps",
-        "stop",
-        "start",
-        "rm",
-        "logs",
-        "volume",
-        "port",
-        "exec",
-        "images",
-        "pull",
-        "tag",
-        "rmi",
-        "__supervise",
-        "help",
-        "-h",
-        "--help",
-        "-V",
-    ];
-    let known = args
-        .get(1)
-        .and_then(|a| a.to_str())
-        .is_some_and(|first| KNOWN.contains(&first) || first == "--version");
-    if !known {
-        args.insert(1.min(args.len()), OsString::from("build"));
-    }
-    args
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let cli = Cli::parse_from(with_default_command(std::env::args_os().collect()));
-    match cli.command {
-        Command::Push {
-            layout,
-            reference,
-            tag,
-            username,
-            password_stdin,
-        } => {
-            let credentials = registry_credentials(&reference, username, password_stdin)?;
-            let digest = push(&layout, &reference, tag.as_deref(), credentials.as_ref()).await?;
-            println!("pushed {reference} ({digest})");
-            Ok(())
-        }
-        Command::Cache { action } => cache_command(action),
-        Command::Build(args) => build_command(args).await,
-        Command::Run(args) => run_command(args).await,
-        Command::Exec(args) => exec_command(args),
-        Command::Images { quiet, root } => {
-            print_images(&root.open()?.images()?, quiet);
-            Ok(())
-        }
-        Command::Pull { reference, root } => {
-            let id = runtime::pull_image(&root.open()?, &reference).await?;
-            println!("sha256:{id}");
-            Ok(())
-        }
-        Command::Tag {
-            source,
-            target,
-            root,
-        } => runtime::tag_image(&root.open()?, &source, &target).await,
-        Command::Rmi {
-            images,
-            force,
-            root,
-        } => {
-            let store = root.open()?;
-            for image in images {
-                for line in store.remove_image(&image, force)? {
-                    println!("{line}");
-                }
-            }
-            Ok(())
-        }
-        Command::Ps { all, quiet, root } => {
-            let containers: Vec<Container> = root
-                .open()?
-                .list()?
-                .into_iter()
-                .filter(|c| all || c.state.status == Status::Running)
-                .collect();
-            print_containers(&containers, quiet);
-            Ok(())
-        }
-        Command::Stop {
-            containers,
-            time,
-            root,
-        } => {
-            let store = root.open()?;
-            for reference in containers {
-                let id = store.find(&reference)?.config.id;
-                runtime::stop(&store, &id, Duration::from_secs(time))?;
-                println!("{reference}");
-            }
-            Ok(())
-        }
-        Command::Start { containers, root } => {
-            let store = root.open()?;
-            for reference in containers {
-                let id = store.find(&reference)?.config.id;
-                runtime::start_detached(&store, &id, supervisor_command(&store, &id)?)?;
-                println!("{reference}");
-            }
-            Ok(())
-        }
-        Command::Rm {
-            containers,
-            force,
-            volumes,
-            root,
-        } => {
-            let store = root.open()?;
-            for reference in containers {
-                let id = store.find(&reference)?.config.id;
-                runtime::remove(&store, &id, force, volumes)?;
-                println!("{reference}");
-            }
-            Ok(())
-        }
-        Command::Port { container, root } => {
-            for p in root.open()?.find(&container)?.state.ports {
-                println!(
-                    "{}/{} -> {}:{}",
-                    p.container_port,
-                    p.protocol.name(),
-                    p.host_ip,
-                    p.host_port
-                );
-            }
-            Ok(())
-        }
-        Command::Volume { action, root } => {
-            let store = root.open()?;
-            match action {
-                VolumeCommand::Create { name } => {
-                    store.create_volume(&name)?;
-                    println!("{name}");
-                }
-                VolumeCommand::Ls => {
-                    for name in store.volumes()? {
-                        println!("{name}");
-                    }
-                }
-                VolumeCommand::Rm { names } => {
-                    for name in names {
-                        store.remove_volume(&name)?;
-                        println!("{name}");
-                    }
-                }
-            }
-            Ok(())
-        }
-        Command::Logs {
-            container,
-            follow,
-            root,
-        } => {
-            let store = root.open()?;
-            let id = store.find(&container)?.config.id;
-            runtime::logs(&store, &id, follow, &mut std::io::stdout().lock())
-        }
-        Command::Supervise { id, root } => {
-            let code = runtime::supervise(&root.open()?, &id)?;
-            std::process::exit(code)
-        }
-    }
+/// Give `source` (a local image, a layout directory or a registry reference)
+/// the name `target`.
+pub async fn tag_image(store: &Store, source: &str, target: &str) -> Result<()> {
+    let image = image::prepare(store, source, None).await?;
+    store.set_tag(target, &image.id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn run(args: &[&str]) -> Vec<String> {
-        with_default_command(args.iter().map(OsString::from).collect())
-            .into_iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect()
-    }
-
     #[test]
-    fn build_is_the_default_command() {
-        assert_eq!(
-            run(&["rbuild", ".", "--out", "x"]),
-            ["rbuild", "build", ".", "--out", "x"]
-        );
-        assert_eq!(
-            run(&["rbuild", "--out", "x"]),
-            ["rbuild", "build", "--out", "x"]
-        );
-        assert_eq!(run(&["rbuild"]), ["rbuild", "build"]);
-    }
-
-    #[test]
-    fn explicit_subcommands_and_flags_are_kept() {
-        for first in [
-            "build",
-            "push",
-            "cache",
-            "run",
-            "ps",
-            "stop",
-            "rm",
-            "help",
-            "-h",
-            "--version",
-        ] {
-            assert_eq!(run(&["rbuild", first, "a"]), ["rbuild", first, "a"]);
+    fn names_are_normalized() {
+        for same in ["alpine", "alpine:latest", "docker.io/library/alpine"] {
+            assert_eq!(normalize(same), "alpine:latest");
         }
-    }
-
-    #[test]
-    fn the_cli_definition_is_valid() {
-        use clap::CommandFactory;
-        Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn run_keeps_the_flags_of_the_container_command() {
-        let cli = Cli::try_parse_from([
-            "rbuild", "run", "-d", "--name", "web", "./img", "sh", "-c", "ls -l",
-        ])
-        .unwrap();
-        let Command::Run(args) = cli.command else {
-            panic!("not a run");
-        };
-        assert!(args.detach);
-        assert_eq!(
-            (args.image.as_str(), args.name.as_deref()),
-            ("./img", Some("web"))
-        );
-        assert_eq!(args.args, ["sh", "-c", "ls -l"]);
-    }
-
-    #[test]
-    fn human_readable_status() {
-        assert_eq!(elapsed(100, 101), "1 second");
-        assert_eq!(elapsed(0, 120), "2 minutes");
-        assert_eq!(elapsed(0, 7200), "2 hours");
-        assert_eq!(truncate("abcdef", 4), "abc…");
-        assert_eq!(truncate("ab", 4), "ab");
-    }
-
-    #[test]
-    fn push_is_parsed_as_a_subcommand() {
-        let cli = Cli::try_parse_from(with_default_command(
-            ["rbuild", "push", "./out", "localhost:5000/app:1"]
-                .map(OsString::from)
-                .into(),
-        ))
-        .unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Push { ref reference, .. } if reference == "localhost:5000/app:1"
-        ));
+        assert_eq!(normalize("localhost:5000/app"), "localhost:5000/app:latest");
+        assert_eq!(normalize("ghcr.io/me/app:1"), "ghcr.io/me/app:1");
     }
 }
