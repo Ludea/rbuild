@@ -3,7 +3,8 @@
 //! Sources can be files, directories, globs, heredocs and (for ADD) HTTP(S)
 //! URLs. Files get the owner given by `--chown` (root by default) and the mode
 //! given by `--chmod` (octal or symbolic; the source mode by default). Symlinks
-//! are copied as symlinks. ADD extracts local tar / tar.gz archives.
+//! are copied as symlinks. ADD extracts local tar archives, plain or compressed
+//! with gzip, bzip2, xz or zstd.
 
 use std::{
     collections::BTreeSet,
@@ -14,12 +15,14 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use flate2::read::GzDecoder;
+use bzip2::read::MultiBzDecoder;
+use flate2::read::MultiGzDecoder;
 use rbuild_image::{
     layout::{finish_layer, sha256_file, sha256_hex, sha512_file, NewLayer},
     store::BlobStore,
 };
 use walkdir::{os::unix::MetadataExt as _, WalkDir};
+use xz2::read::XzDecoder;
 
 use crate::{
     git::{self, GitSource},
@@ -334,20 +337,28 @@ fn expand_glob(job: &CopyJob, pattern: &Path) -> Result<Vec<PathBuf>> {
     Ok(current)
 }
 
-/// Whether `path` is a tar archive, plain or gzip-compressed.
-fn is_tar(path: &Path) -> Result<bool> {
-    let mut head = [0u8; 2];
-    let n = fs::File::open(path)?.read(&mut head)?;
-    let gzip = n == 2 && head == [0x1f, 0x8b];
-
+/// The content of `path`, decompressed according to its first bytes.
+fn decompressed(path: &Path) -> Result<Box<dyn Read>> {
+    let mut head = Vec::new();
+    fs::File::open(path)?.take(6).read_to_end(&mut head)?;
     let file = fs::File::open(path)?;
-    let mut reader: Box<dyn Read> = if gzip {
-        Box::new(GzDecoder::new(file))
+    Ok(if head.starts_with(&[0x1f, 0x8b]) {
+        Box::new(MultiGzDecoder::new(file))
+    } else if head.starts_with(b"BZh") {
+        Box::new(MultiBzDecoder::new(file))
+    } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+        Box::new(XzDecoder::new_multi_decoder(file))
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        Box::new(zstd::stream::read::Decoder::new(file)?)
     } else {
         Box::new(file)
-    };
+    })
+}
+
+/// Whether `path` is a tar archive, plain or compressed.
+fn is_tar(path: &Path) -> Result<bool> {
     let mut block = [0u8; 512];
-    Ok(reader.read_exact(&mut block).is_ok() && &block[257..262] == b"ustar")
+    Ok(decompressed(path)?.read_exact(&mut block).is_ok() && &block[257..262] == b"ustar")
 }
 
 /// Relative, normalized path of an archive entry; `None` when empty or escaping.
@@ -478,16 +489,7 @@ impl Emitter<'_> {
         let digest = sha256_file(archive)?;
         self.note("archive", dest, 0, &format!("{digest}{:?}", self.mode));
 
-        let mut head = [0u8; 2];
-        let n = fs::File::open(archive)?.read(&mut head)?;
-        let file = fs::File::open(archive)?;
-        let reader: Box<dyn Read> = if n == 2 && head == [0x1f, 0x8b] {
-            Box::new(GzDecoder::new(file))
-        } else {
-            Box::new(file)
-        };
-
-        let mut tar = tar::Archive::new(reader);
+        let mut tar = tar::Archive::new(decompressed(archive)?);
         for entry in tar.entries()? {
             let mut entry = entry?;
             let entry_path = entry.path()?.into_owned();
@@ -767,7 +769,42 @@ pub fn build_copy_layer_keyed(job: &CopyJob) -> Result<(NewLayer, String)> {
 
 #[cfg(test)]
 mod tests {
+    use flate2::read::GzDecoder;
+
     use super::*;
+
+    #[test]
+    fn every_compression_is_recognized() {
+        use std::io::Write;
+
+        let dir = scratch("compression");
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_path_with_name(dir.join("src/a.txt"), "a.txt")
+            .unwrap();
+        let plain = builder.into_inner().unwrap();
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        gz.write_all(&plain).unwrap();
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), Default::default());
+        bz.write_all(&plain).unwrap();
+        let mut xz = xz2::write::XzEncoder::new(Vec::new(), 6);
+        xz.write_all(&plain).unwrap();
+        let archives = [
+            gz.finish().unwrap(),
+            bz.finish().unwrap(),
+            xz.finish().unwrap(),
+            zstd::stream::encode_all(plain.as_slice(), 0).unwrap(),
+            plain,
+        ];
+        for data in archives {
+            let path = dir.join("archive");
+            fs::write(&path, data).unwrap();
+            assert!(is_tar(&path).unwrap());
+        }
+        assert!(!is_tar(&dir.join("src/a.txt")).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rbuild-copy-{name}-{}", std::process::id()));
