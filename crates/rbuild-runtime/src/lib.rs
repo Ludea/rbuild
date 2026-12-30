@@ -4,6 +4,7 @@
 
 mod catalog;
 mod image;
+mod inspect;
 mod limits;
 mod ports;
 mod state;
@@ -25,6 +26,7 @@ use rbuild_exec::run::{self, send_signal, ExecSpec};
 use serde_json::Value;
 
 pub use catalog::{load_image, pull_image, tag_image, ImageInfo};
+pub use inspect::render_inspect;
 pub use limits::{LimitOptions, Limits};
 pub use state::{
     Container, ContainerConfig, Network, PortBinding, Protocol, RunState, Status, Store, Volume,

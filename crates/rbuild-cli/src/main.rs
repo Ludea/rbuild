@@ -71,6 +71,16 @@ enum Command {
         #[command(flatten)]
         root: RootArg,
     },
+    /// Show containers or images as JSON
+    Inspect {
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Template: {{.Field}} and {{json .Field}}
+        #[arg(short, long)]
+        format: Option<String>,
+        #[command(flatten)]
+        root: RootArg,
+    },
     /// List local images
     Images {
         /// Print only the image ids
@@ -788,6 +798,7 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "port",
         "exec",
         "images",
+        "inspect",
         "pull",
         "tag",
         "rmi",
@@ -832,6 +843,20 @@ async fn main() -> Result<()> {
         Command::Build(args) => build_command(args).await,
         Command::Run(args) => run_command(args).await,
         Command::Exec(args) => exec_command(args),
+        Command::Inspect {
+            names,
+            format,
+            root,
+        } => {
+            let store = root.open()?;
+            let objects = names
+                .iter()
+                .map(|name| store.inspect(name))
+                .collect::<Result<Vec<_>>>()?;
+            let text = runtime::render_inspect(&objects, format.as_deref())?;
+            println!("{text}");
+            Ok(())
+        }
         Command::Images { quiet, root } => {
             print_images(&root.open()?.images()?, quiet);
             Ok(())

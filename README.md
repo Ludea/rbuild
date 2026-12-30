@@ -45,7 +45,7 @@ Without `--out`, the image is stored locally: `rbuild build -t app . && rbuild r
 
 Streams the layers and sends the manifest byte for byte. Credentials come from the
 flags, then `RBUILD_REGISTRY_USERNAME`/`RBUILD_REGISTRY_PASSWORD`, then the
-`docker login` config (`credsStore` helpers are not run). Pulling private base images
+`docker login` config (`credsStore` and `credHelpers` included). Pulling private base images
 uses the same `docker login` config. Registries on `localhost` use http.
 
 ### Containers: `run`, `exec`, `ps`, `stop`, `start`, `rm`, `logs`, `volume`
@@ -72,6 +72,10 @@ Resource limits (cgroups): `-m`, `--memory-swap`, `--memory-reservation`, `--cpu
 name before pulling; `rbuild tag ./image app:1.0` names a built layout. `FROM` and
 `--from` use local images too (`build --pull` forces the registry), and
 `rbuild push NAME` pushes one.
+
+`rbuild inspect NAME` shows containers and images as Docker-like JSON; `-f` takes
+`{{.Field}}` and `{{json .Field}}`. Registry credentials come from `docker login`,
+credential helpers included.
 
 `rbuild exec [-i] [-t] [-d] [-e] [-w] [-u] NAME CMD` runs a command in a running
 container. `-it` gives a terminal, for `run` and `exec`.

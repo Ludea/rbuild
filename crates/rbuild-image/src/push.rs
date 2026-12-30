@@ -5,7 +5,9 @@
 
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 use anyhow::{bail, Context, Result};
@@ -193,8 +195,52 @@ fn config_keys(registry: &str) -> Vec<String> {
     keys
 }
 
+/// The answer of `docker-credential-* get`.
+fn parse_helper_output(output: &[u8]) -> Option<Credentials> {
+    let json: Value = serde_json::from_slice(output).ok()?;
+    let username = json["Username"].as_str()?;
+    // Identity tokens need an OAuth exchange, which is not implemented.
+    if username == "<token>" {
+        return None;
+    }
+    Some(Credentials {
+        username: username.to_owned(),
+        password: json["Secret"].as_str()?.to_owned(),
+    })
+}
+
+fn helper_credentials(helper: &str, registry: &str) -> Option<Credentials> {
+    if helper.is_empty() || helper.contains('/') {
+        return None;
+    }
+    let server = match registry {
+        "docker.io" | "index.docker.io" => "https://index.docker.io/v1/",
+        other => other,
+    };
+    let mut child = Command::new(format!("docker-credential-{helper}"))
+        .arg("get")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(server.as_bytes()).ok()?;
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_helper_output(&output.stdout)
+}
+
 fn credentials_in(config: &Path, registry: &str) -> Option<Credentials> {
     let json: Value = serde_json::from_slice(&fs::read(config).ok()?).ok()?;
+    // As with Docker: the registry's helper, else the default store, else `auths`.
+    let helper = json["credHelpers"][registry]
+        .as_str()
+        .or_else(|| json["credsStore"].as_str());
+    if let Some(found) = helper.and_then(|h| helper_credentials(h, registry)) {
+        return Some(found);
+    }
     let auths = json["auths"].as_object()?;
     for key in config_keys(registry) {
         let Some(entry) = auths.get(&key) else {
@@ -221,7 +267,7 @@ fn credentials_in(config: &Path, registry: &str) -> Option<Credentials> {
 }
 
 /// Credentials stored by `docker login` (`$DOCKER_CONFIG` or `~/.docker`) for
-/// `registry`. Credential helpers (`credsStore`) are not run.
+/// `registry`, credential helpers (`credsStore`, `credHelpers`) included.
 pub fn credentials_from_docker_config(registry: &str) -> Option<Credentials> {
     let dir = env::var_os("DOCKER_CONFIG")
         .map(PathBuf::from)
@@ -242,6 +288,16 @@ mod tests {
         assert_eq!(base64_decode("dXNlcjpwYXNzMTI=").unwrap(), b"user:pass12");
         assert_eq!(base64_decode("").unwrap(), b"");
         assert!(base64_decode("a$b").is_none());
+    }
+
+    #[test]
+    fn helper_output() {
+        let found = parse_helper_output(br#"{"Username":"u","Secret":"p"}"#).unwrap();
+        assert_eq!(
+            (found.username.as_str(), found.password.as_str()),
+            ("u", "p")
+        );
+        assert!(parse_helper_output(br#"{"Username":"<token>","Secret":"t"}"#).is_none());
     }
 
     #[test]
