@@ -1,9 +1,10 @@
-//! `ADD <git repository>`: clone a repository over http(s) or git://, check out a
+//! `ADD <git repository>`: clone a repository over http(s), SSH or git://, check out a
 //! reference and expose the working tree as a directory to copy.
 //!
 //! Syntax: `https://host/repo.git[#<ref>[:<subdir>]]`, where `<ref>` is a branch,
 //! a tag or a commit. A `GIT_AUTH_TOKEN` secret is used as the password of
-//! private https repositories. Git over SSH is not supported.
+//! private https repositories. SSH uses the agent at `$SSH_AUTH_SOCK` and checks
+//! host keys against `~/.ssh/known_hosts`.
 
 use std::{
     fs,
@@ -13,7 +14,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use git2::{
     build::{CheckoutBuilder, RepoBuilder},
-    Commit, Cred, FetchOptions, RemoteCallbacks, Repository,
+    Commit, Cred, CredentialType, FetchOptions, RemoteCallbacks, Repository,
 };
 
 use crate::copy::clean_rel;
@@ -34,16 +35,25 @@ pub fn is_git_source(source: &str) -> bool {
         || url.starts_with("ssh://")
 }
 
+/// `ssh://...`, or the scp form `git@host:path`.
+fn is_ssh(url: &str) -> bool {
+    url.starts_with("ssh://") || url.starts_with("git@")
+}
+
+impl GitSource {
+    pub fn is_ssh(&self) -> bool {
+        is_ssh(&self.url)
+    }
+}
+
 pub fn parse(source: &str) -> Result<GitSource> {
     let (url, fragment) = match source.split_once('#') {
         Some((url, fragment)) => (url, Some(fragment)),
         None => (source, None),
     };
-    if url.starts_with("git@") || url.starts_with("ssh://") {
-        bail!("git over SSH is not supported, use an https:// URL: {source}");
-    }
-    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("git://")) {
-        bail!("unsupported git URL {url:?}: use https://, http:// or git://");
+    let schemes = ["https://", "http://", "git://"];
+    if !(is_ssh(url) || schemes.iter().any(|s| url.starts_with(s))) {
+        bail!("unsupported git URL {url:?}: use https://, http://, ssh:// or git://");
     }
 
     let (reference, subdir) = match fragment {
@@ -65,18 +75,26 @@ pub fn parse(source: &str) -> Result<GitSource> {
 
 fn clone_repo(url: &str, dir: &Path, token: Option<&str>) -> Result<Repository> {
     let mut callbacks = RemoteCallbacks::new();
-    if let Some(token) = token {
-        let token = token.to_owned();
-        let mut attempts = 0;
-        callbacks.credentials(move |_url, _user, _allowed| {
-            // libgit2 asks again after a rejection: do not loop on a bad token.
-            attempts += 1;
-            if attempts > 2 {
-                return Err(git2::Error::from_str("authentication failed"));
-            }
-            Cred::userpass_plaintext("x-access-token", &token)
-        });
-    }
+    let token = token.map(str::to_owned);
+    let mut attempts = 0;
+    callbacks.credentials(move |_url, user, allowed| {
+        let user = user.unwrap_or("git");
+        if allowed.contains(CredentialType::USERNAME) {
+            return Cred::username(user);
+        }
+        // libgit2 asks again after a rejection: do not loop on bad credentials.
+        attempts += 1;
+        if attempts > 2 {
+            return Err(git2::Error::from_str("authentication failed"));
+        }
+        if allowed.contains(CredentialType::SSH_KEY) {
+            return Cred::ssh_key_from_agent(user);
+        }
+        match &token {
+            Some(token) => Cred::userpass_plaintext("x-access-token", token),
+            None => Err(git2::Error::from_str("authentication required")),
+        }
+    });
     let mut fetch = FetchOptions::new();
     fetch.remote_callbacks(callbacks);
 
@@ -193,8 +211,11 @@ mod tests {
         );
         assert_eq!(parse("https://h/r.git#:docs").unwrap().reference, None);
 
-        assert!(parse("git@github.com:o/r.git").is_err());
-        assert!(parse("ssh://git@h/r.git").is_err());
+        let scp = parse("git@github.com:o/r.git#main").unwrap();
+        assert_eq!(scp.url, "git@github.com:o/r.git");
+        assert!(scp.is_ssh());
+        assert!(parse("ssh://git@h/r.git").unwrap().is_ssh());
+        assert!(!parse("https://h/r.git").unwrap().is_ssh());
         assert!(parse("ftp://h/r.git").is_err());
     }
 

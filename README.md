@@ -15,7 +15,7 @@ rbuild cache prune --older-than 7d --max-size 10G  # clean the cache
 - Linux. Building an image with `RUN` steps needs **root** (overlayfs, namespaces,
   cgroups). Images made only of `FROM`/`COPY`/`ADD`/metadata instructions build
   without root.
-- `libseccomp` (build time), `libssl` and `pkg-config` (build time, for git over https).
+- `libseccomp` (build time), `libssl` and `pkg-config` (build time, for git over https and SSH).
 - `ip` (iproute2) and `iptables` (or `nft`) for the default RUN network; without
   them RUN steps fall back to the host network, with a warning.
 
@@ -34,7 +34,7 @@ Without `--out`, the image is stored locally: `rbuild build -t app . && rbuild r
 | `--target` | stage to build (default: the last one) |
 | `--platform os/arch[/variant]` | target platform (default: the host's) |
 | `--secret id=N,src=FILE` / `id=N,env=VAR` | secret for `RUN --mount=type=secret` |
-| `--ssh default` / `--ssh SOCKET` | SSH agent for `RUN --mount=type=ssh` |
+| `--ssh default` / `--ssh SOCKET` | SSH agent for `RUN --mount=type=ssh` and `ADD git@...` |
 | `--allow security.insecure` | allow `RUN --security=insecure` |
 | `--network bridge\|host` | network of RUN steps (default `bridge`) |
 | `--cache-dir`, `--no-cache` | layer cache (default `~/.cache/rbuild`) |
@@ -101,7 +101,7 @@ least recently used ones; `--all` also clears the persistent `--mount=type=cache
   included); `--mount` (bind, cache, tmpfs, secret, ssh), `--network`, `--security`.
 - **COPY / ADD**: globs, `.dockerignore`, `--from` (stage or image), `--chown`,
   `--chmod` (octal or symbolic), `--exclude`, `--parents`, `--link` (no effect),
-  heredocs; ADD also extracts local tar/tar.gz archives, downloads http(s) URLs
+  heredocs; ADD also extracts local tar (gzip, bzip2, xz, zstd) archives, downloads http(s) URLs
   (`--checksum`), and clones git repositories
   (`ADD https://host/repo.git#ref:subdir`, `--keep-git-dir`, `GIT_AUTH_TOKEN` secret).
 - **Metadata**: `ENV`, `ARG`, `LABEL`, `WORKDIR`, `USER`, `CMD`, `ENTRYPOINT`,
@@ -121,7 +121,8 @@ step needs the filesystem, so a fully cached build unpacks nothing.
 
 - The RUN network is a private bridge (`rbuild0`, 10.88.0.0/16, NAT through iptables or
   nft, IPv4 only), configured with `ip`/`iptables` rather than netlink.
-- Git over SSH is not supported (use https URLs).
+- `ADD git@...`/`ssh://` needs `--ssh` and the host in `~/.ssh/known_hosts`
+  (of root under `sudo`).
 - Built layers are gzip; gzip, zstd and uncompressed bases are read. Pulls are anonymous or use `docker login`.
 - Namespaces left by a build that was killed are removed by the next build.
 

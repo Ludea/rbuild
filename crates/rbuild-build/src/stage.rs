@@ -799,8 +799,13 @@ impl Ctx {
 
             let source = self.expand(source)?;
             if is_add && git::is_git_source(&source) {
+                let source = git::parse(&source)?;
+                // As with Docker, the SSH agent is only used when asked for.
+                if source.is_ssh() && self.ssh_sock.is_none() {
+                    anyhow::bail!("git over SSH needs `--ssh default`");
+                }
                 sources.push(Source::Git {
-                    source: git::parse(&source)?,
+                    source,
                     keep_git_dir,
                 });
                 continue;

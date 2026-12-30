@@ -585,7 +585,7 @@ struct BuildArgs {
     /// Secret for RUN --mount=type=secret: id=NAME,src=FILE or id=NAME,env=VAR (repeatable)
     #[arg(long, value_parser = parse_secret)]
     secret: Vec<(String, SecretSource)>,
-    /// SSH agent for RUN --mount=type=ssh: `default` ($SSH_AUTH_SOCK) or a socket path
+    /// SSH agent for RUN --mount=type=ssh and ADD: `default` ($SSH_AUTH_SOCK) or a socket path
     #[arg(long)]
     ssh: Option<String>,
     /// Entitlement: security.insecure or network.host (repeatable)
@@ -792,6 +792,11 @@ async fn build_command(args: BuildArgs) -> Result<()> {
         Ok(store) if !args.pull => store.local_layouts()?,
         _ => BTreeMap::new(),
     };
+    let ssh_sock = resolve_ssh(args.ssh.as_deref())?;
+    if let Some(sock) = &ssh_sock {
+        // libssh2 (`ADD git@...`) only reads the variable. No other thread runs yet.
+        std::env::set_var("SSH_AUTH_SOCK", sock);
+    }
     let options = BuildOptions {
         local_images,
         dockerignore: read_dockerignore(&args.file, &args.context),
@@ -807,7 +812,7 @@ async fn build_command(args: BuildArgs) -> Result<()> {
         verbose: !args.quiet,
         platform: args.platform,
         secrets: args.secret.into_iter().collect(),
-        ssh_sock: resolve_ssh(args.ssh.as_deref())?,
+        ssh_sock,
         allow_insecure,
         network: args.network,
     };

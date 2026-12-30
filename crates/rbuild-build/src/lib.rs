@@ -21,8 +21,6 @@
 //! RUN steps run on a private bridge network with NAT by default (needs `ip` and
 //! iptables or nft; IPv4 only), on the host's network with `--network=host`, or
 //! without network with `--network=none`.
-//!
-//! Not supported: git over SSH (use https URLs).
 
 mod cache;
 mod copy;
