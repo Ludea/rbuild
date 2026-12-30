@@ -178,6 +178,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recognizes_git_contexts() {
+        for git in [
+            "https://h/r.git#main:sub",
+            "git@h:o/r.git",
+            "github.com/o/r",
+        ] {
+            assert!(crate::is_git_context(git), "{git}");
+        }
+        for directory in [".", "./repo.git", "/srv/app"] {
+            assert!(!crate::is_git_context(directory), "{directory}");
+        }
+    }
+
+    #[test]
     fn detects_and_parses_sources() {
         assert!(is_git_source("https://github.com/o/r.git"));
         assert!(is_git_source("https://github.com/o/r.git#v1:sub"));

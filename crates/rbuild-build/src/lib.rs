@@ -92,6 +92,45 @@ pub struct BuildOptions {
     pub local_images: BTreeMap<String, PathBuf>,
 }
 
+/// Whether a build context is a git repository rather than a directory.
+pub fn is_git_context(context: &str) -> bool {
+    context.starts_with("github.com/")
+        || (git::is_git_source(context) && (context.contains("://") || context.starts_with("git@")))
+}
+
+/// Clone the context `URL[#REF[:SUBDIR]]` into `dir` and return the directory to
+/// build. `token` is the `GIT_AUTH_TOKEN` secret; `ssh` whether `--ssh` was given.
+pub fn clone_context(
+    context: &str,
+    dir: &Path,
+    token: Option<&SecretSource>,
+    ssh: bool,
+) -> Result<PathBuf> {
+    let url = if context.starts_with("github.com/") {
+        format!("https://{context}")
+    } else {
+        context.to_owned()
+    };
+    let source = git::parse(&url)?;
+    if source.is_ssh() && !ssh {
+        anyhow::bail!("git over SSH needs `--ssh default`");
+    }
+    let token = match token {
+        Some(secret) => Some(
+            String::from_utf8_lossy(&mounts::secret_bytes(secret)?)
+                .trim()
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let root = git::fetch(&source, dir, false, token.as_deref(), None)?;
+    // A subdirectory that is a symlink must not lead out of the clone.
+    if !root.canonicalize()?.starts_with(dir.canonicalize()?) {
+        anyhow::bail!("the context leads outside of the repository");
+    }
+    Ok(root)
+}
+
 /// Build the target stage and write the image to `out` (OCI layout).
 /// Returns the manifest digest.
 pub async fn build(df: &Dockerfile, opts: &BuildOptions, out: &Path, tag: &str) -> Result<String> {

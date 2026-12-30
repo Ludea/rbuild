@@ -23,11 +23,13 @@ rbuild cache prune --older-than 7d --max-size 10G  # clean the cache
 
 ### `rbuild build [CONTEXT] [options]`
 
-Without `--out`, the image is stored locally: `rbuild build -t app . && rbuild run app`.
+`CONTEXT` is a directory or a git URL (`https://host/repo.git#ref:subdir`, SSH
+with `--ssh default`, `github.com/owner/repo`); `GIT_AUTH_TOKEN` is read from
+`--secret`. Without `--out`, the image is stored locally: `rbuild build -t app . && rbuild run app`.
 
 | Option | Meaning |
 | --- | --- |
-| `-f, --file` | Dockerfile (default `./Dockerfile`); `<file>.dockerignore` then `<context>/.dockerignore` are read |
+| `-f, --file` | Dockerfile (default `<context>/Dockerfile`); `<file>.dockerignore` then `<context>/.dockerignore` are read |
 | `-o, --out` | write an OCI layout directory instead of a local image |
 | `-t, --tag` | name recorded in the layout (default `rbuild:latest`) |
 | `--build-arg K=V` | build argument (repeatable) |

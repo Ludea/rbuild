@@ -9,7 +9,10 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use rbuild_build::{build, parse_size, BuildOptions, Cache, DefaultNetwork, SecretSource};
+use rbuild_build::{
+    build, clone_context, is_git_context, parse_size, BuildOptions, Cache, DefaultNetwork,
+    SecretSource,
+};
 use rbuild_exec::tty::read_secret;
 use rbuild_image::login::{login, logout};
 use rbuild_image::push::{credentials_from_docker_config, push, registry_of, Credentials};
@@ -556,12 +559,12 @@ fn print_containers(containers: &[Container], quiet: bool) {
 
 #[derive(Args)]
 struct BuildArgs {
-    /// Build context directory
+    /// Build context: a directory or a git URL (`URL[#REF[:SUBDIR]]`)
     #[arg(default_value = ".")]
     context: PathBuf,
-    /// Dockerfile path
-    #[arg(short, long, default_value = "Dockerfile")]
-    file: PathBuf,
+    /// Dockerfile path (default: `Dockerfile` in the context)
+    #[arg(short, long)]
+    file: Option<PathBuf>,
     /// Write an OCI layout directory instead of storing a local image
     #[arg(short, long)]
     out: Option<PathBuf>,
@@ -771,11 +774,61 @@ fn cache_command(action: CacheCommand) -> Result<()> {
     Ok(())
 }
 
+/// The clone of a git context, removed when dropped.
+struct Checkout(PathBuf);
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 async fn build_command(args: BuildArgs) -> Result<()> {
-    let source = fs::read_to_string(&args.file)
-        .with_context(|| format!("cannot read {}", args.file.display()))?;
+    let ssh_sock = resolve_ssh(args.ssh.as_deref())?;
+    if let Some(sock) = &ssh_sock {
+        // libssh2 (git over SSH) only reads the variable. No other thread runs yet.
+        std::env::set_var("SSH_AUTH_SOCK", sock);
+    }
+
+    let url = args
+        .context
+        .to_str()
+        .filter(|c| !args.context.exists() && is_git_context(c));
+    // `_checkout` keeps the clone until the end of the build.
+    let (context, file, _checkout) = match url {
+        Some(url) => {
+            let name = format!("rbuild-context-{}", std::process::id());
+            let checkout = Checkout(args.work.with_file_name(name));
+            let token = args
+                .secret
+                .iter()
+                .find(|(id, _)| id == "GIT_AUTH_TOKEN")
+                .map(|(_, secret)| secret);
+            let context = clone_context(url, &checkout.0, token, ssh_sock.is_some())?;
+            // Relative to the repository, and never outside of it.
+            let file = context.join(args.file.as_deref().unwrap_or(Path::new("Dockerfile")));
+            if !file
+                .canonicalize()
+                .with_context(|| format!("cannot read {}", file.display()))?
+                .starts_with(context.canonicalize()?)
+            {
+                bail!("the Dockerfile is outside of the repository");
+            }
+            (context, file, Some(checkout))
+        }
+        None => {
+            let file = match &args.file {
+                Some(file) => file.clone(),
+                None => args.context.join("Dockerfile"),
+            };
+            (args.context.clone(), file, None)
+        }
+    };
+
+    let source =
+        fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
     let dockerfile = rbuild_parser::parse(&source)
-        .with_context(|| format!("cannot parse {}", args.file.display()))?;
+        .with_context(|| format!("cannot parse {}", file.display()))?;
 
     let mut allow_insecure = false;
     for entitlement in &args.allow {
@@ -792,15 +845,10 @@ async fn build_command(args: BuildArgs) -> Result<()> {
         Ok(store) if !args.pull => store.local_layouts()?,
         _ => BTreeMap::new(),
     };
-    let ssh_sock = resolve_ssh(args.ssh.as_deref())?;
-    if let Some(sock) = &ssh_sock {
-        // libssh2 (`ADD git@...`) only reads the variable. No other thread runs yet.
-        std::env::set_var("SSH_AUTH_SOCK", sock);
-    }
     let options = BuildOptions {
         local_images,
-        dockerignore: read_dockerignore(&args.file, &args.context),
-        context_dir: args.context,
+        dockerignore: read_dockerignore(&file, &context),
+        context_dir: context,
         build_args: args.build_args.into_iter().collect::<BTreeMap<_, _>>(),
         target: args.target,
         work_dir: args.work,
