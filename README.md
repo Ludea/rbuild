@@ -69,7 +69,9 @@ Resource limits (cgroups): `-m`, `--memory-swap`, `--memory-reservation`, `--cpu
 `-c`, `--cpuset-cpus`, `--pids-limit`.
 
 `rbuild images`, `pull`, `tag` and `rmi` manage local images. `run` uses a local
-name before pulling; `rbuild tag ./image app:1.0` names a built layout.
+name before pulling; `rbuild tag ./image app:1.0` names a built layout. `FROM` and
+`--from` use local images too (`build --pull` forces the registry), and
+`rbuild push NAME` pushes one.
 
 `rbuild exec [-i] [-t] [-d] [-e] [-w] [-u] NAME CMD` runs a command in a running
 container. `-it` gives a terminal, for `run` and `exec`.

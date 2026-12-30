@@ -8,8 +8,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use rbuild_image::{
-    layout::sha256_hex,
-    pull::{pull, Platform},
+    layout::{sha256_hex, LayoutWriter},
+    pull::{pull, Layer, Platform},
     push::{blob_path, select_manifest},
     store::BlobStore,
     unpack::unpack_layer,
@@ -82,9 +82,32 @@ fn unpack(store: &Store, id: &str, layers: &Layers) -> Result<()> {
     Ok(())
 }
 
+/// An OCI layout of the image, for `push` and `FROM`.
+fn keep_layout(store: &Store, id: &str, config: &Value, layers: &Layers) -> Result<()> {
+    let dir = store.layout_dir(id);
+    if dir.join("index.json").is_file() {
+        return Ok(());
+    }
+    let layers = layers
+        .iter()
+        .map(|(media_type, path)| {
+            let digest = path.file_name().context("layer without a name")?;
+            Ok(Layer {
+                media_type: media_type.clone(),
+                path: path.clone(),
+                digest: digest.to_string_lossy().into_owned(),
+                size: fs::metadata(path)?.len(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    LayoutWriter::create(&dir)?.write_image(&layers, config, "latest")?;
+    Ok(())
+}
+
 /// Unpack and keep the configuration next to the files.
 fn save(store: &Store, id: String, config: Value, layers: &Layers) -> Result<Image> {
     unpack(store, &id, layers)?;
+    keep_layout(store, &id, &config, layers)?;
     let path = store.image_dir(&id).join("config.json");
     if !path.is_file() {
         fs::write(&path, serde_json::to_vec(&config)?)?;

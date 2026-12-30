@@ -4,12 +4,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::{pull::Layer, store::BlobStore};
+use crate::{
+    pull::{Layer, PulledImage},
+    push::{blob_path, select_manifest},
+    store::BlobStore,
+};
 
 pub const OCI_LAYER_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 const OCI_LAYER_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
@@ -146,6 +150,50 @@ fn normalize_media_type(mt: &str) -> &str {
     } else {
         OCI_LAYER_TAR
     }
+}
+
+/// `alpine` and `docker.io/library/alpine:latest` are the same local name.
+pub fn normalize_name(reference: &str) -> String {
+    let name = reference.strip_prefix("docker.io/").unwrap_or(reference);
+    let name = name.strip_prefix("library/").unwrap_or(name);
+    let last = name.rsplit('/').next().unwrap_or(name);
+    if name.contains('@') || last.contains(':') {
+        name.to_owned()
+    } else {
+        format!("{name}:latest")
+    }
+}
+
+/// The image of a layout that holds only one.
+pub fn read_image(layout: &Path) -> Result<PulledImage> {
+    let json_at = |path: PathBuf| -> Result<Value> {
+        let bytes = fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("invalid {}", path.display()))
+    };
+    let index = json_at(layout.join("index.json"))?;
+    let manifest = json_at(blob_path(layout, &select_manifest(&index, None)?)?)?;
+    let config_digest = manifest["config"]["digest"]
+        .as_str()
+        .context("manifest without config")?;
+    let config = json_at(blob_path(layout, config_digest)?)?;
+
+    let mut layers = Vec::new();
+    for layer in manifest["layers"]
+        .as_array()
+        .context("manifest without layers")?
+    {
+        let digest = layer["digest"].as_str().context("layer without digest")?;
+        layers.push(Layer {
+            media_type: layer["mediaType"]
+                .as_str()
+                .context("layer without media type")?
+                .to_owned(),
+            path: blob_path(layout, digest)?,
+            digest: digest.trim_start_matches("sha256:").to_owned(),
+            size: layer["size"].as_u64().context("layer without size")?,
+        });
+    }
+    Ok(PulledImage { layers, config })
 }
 
 /// Writes an OCI image layout directory (oci-layout, index.json, blobs/).

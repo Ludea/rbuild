@@ -1,7 +1,7 @@
 //! Build engine: executes the stages of a Dockerfile and writes the target
 //! stage as an OCI image layout.
 //!
-//! - FROM: registry images (for any `--platform`), `scratch` and earlier stages;
+//! - FROM: local and registry images (for any `--platform`), `scratch` and earlier stages;
 //!   predefined `BUILDPLATFORM`/`TARGETARCH`... args.
 //! - RUN: one layer each, with `--mount` (bind, cache, tmpfs, secret, ssh),
 //!   `--network` and `--security`, heredoc scripts (shebangs included).
@@ -42,7 +42,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use rbuild_image::{
-    layout::LayoutWriter,
+    layout::{normalize_name, read_image, LayoutWriter},
     pull::{pull, Layer, Platform, PulledImage},
     store::BlobStore,
     unpack::unpack_layer,
@@ -89,6 +89,9 @@ pub struct BuildOptions {
     pub allow_insecure: bool,
     /// Network of RUN steps without `--network`.
     pub network: DefaultNetwork,
+    /// OCI layout of each local image, by normalized name: used instead of the
+    /// registry by `FROM` and `--from`.
+    pub local_images: BTreeMap<String, PathBuf>,
 }
 
 /// Build the target stage and write the image to `out` (OCI layout).
@@ -278,12 +281,26 @@ impl Build<'_> {
         Ok((needed, read_from))
     }
 
+    /// Like Docker, a local image of the right platform wins over the registry.
+    async fn base_image(&self, image: &str, platform: &Platform) -> Result<PulledImage> {
+        if let Some(layout) = self.opts.local_images.get(&normalize_name(image)) {
+            let local = read_image(layout)?;
+            if local.config["os"].as_str() == Some(platform.os.as_str())
+                && local.config["architecture"].as_str() == Some(platform.arch.as_str())
+            {
+                return Ok(local);
+            }
+        }
+        pull(image, platform, &self.store).await
+    }
+
     /// Pull an image used by `--from=<image>` and unpack it.
     async fn fetch_external(&mut self, image: &str) -> Result<()> {
         if self.ext_roots.contains_key(image) {
             return Ok(());
         }
-        let pulled = pull(image, &self.target_platform, &self.store)
+        let pulled = self
+            .base_image(image, &self.target_platform)
             .await
             .with_context(|| format!("cannot pull {image} for --from"))?;
         let rootfs = self
@@ -313,7 +330,7 @@ impl Build<'_> {
             None if image == "scratch" => scratch(&self.stage_platform(&stage)?),
             None => {
                 let platform = self.stage_platform(&stage)?;
-                pull(&image, &platform, &self.store)
+                self.base_image(&image, &platform)
                     .await
                     .with_context(|| format!("line {}: FROM {image}", stage.line))?
             }

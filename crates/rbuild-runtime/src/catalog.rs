@@ -1,9 +1,13 @@
 //! The local images and their names: `images`, `pull`, `tag` and `rmi`.
 
-use std::{fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{bail, Context, Result};
-use rbuild_image::layout::sha256_hex;
+use rbuild_image::layout::{normalize_name, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -25,18 +29,6 @@ pub struct ImageInfo {
     pub size: u64,
 }
 
-/// `alpine` and `docker.io/library/alpine:latest` are the same name.
-fn normalize(reference: &str) -> String {
-    let name = reference.strip_prefix("docker.io/").unwrap_or(reference);
-    let name = name.strip_prefix("library/").unwrap_or(name);
-    let last = name.rsplit('/').next().unwrap_or(name);
-    if name.contains('@') || last.contains(':') {
-        name.to_owned()
-    } else {
-        format!("{name}:latest")
-    }
-}
-
 fn tree_size(path: &Path) -> u64 {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return 0;
@@ -51,7 +43,7 @@ fn tree_size(path: &Path) -> u64 {
 }
 
 impl Store {
-    fn tag_file(&self, name: &str) -> std::path::PathBuf {
+    fn tag_file(&self, name: &str) -> PathBuf {
         self.root().join("tags").join(sha256_hex(name.as_bytes()))
     }
 
@@ -72,7 +64,7 @@ impl Store {
 
     pub(crate) fn set_tag(&self, reference: &str, id: &str) -> Result<()> {
         let tag = Tag {
-            name: normalize(reference),
+            name: normalize_name(reference),
             id: id.to_owned(),
         };
         let file = self.tag_file(&tag.name);
@@ -94,7 +86,7 @@ impl Store {
 
     /// The id of a local image, from its name or an unambiguous id prefix.
     pub(crate) fn resolve_image(&self, reference: &str) -> Result<Option<String>> {
-        let name = normalize(reference);
+        let name = normalize_name(reference);
         if let Some(tag) = self.tags()?.into_iter().find(|t| t.name == name) {
             return Ok(Some(tag.id));
         }
@@ -136,12 +128,38 @@ impl Store {
             .collect()
     }
 
+    pub(crate) fn layout_dir(&self, id: &str) -> PathBuf {
+        self.root().join("layouts").join(id)
+    }
+
+    /// The OCI layout of each named image, for `FROM`.
+    pub fn local_layouts(&self) -> Result<BTreeMap<String, PathBuf>> {
+        Ok(self
+            .tags()?
+            .into_iter()
+            .map(|t| (t.name, self.layout_dir(&t.id)))
+            .filter(|(_, layout)| layout.join("index.json").is_file())
+            .collect())
+    }
+
+    /// The OCI layout of a local image, for `push`.
+    pub fn layout_of(&self, reference: &str) -> Result<PathBuf> {
+        let id = self
+            .resolve_image(reference)?
+            .with_context(|| format!("no such image: {reference}"))?;
+        let layout = self.layout_dir(&id);
+        if !layout.join("index.json").is_file() {
+            bail!("{reference} was stored by an older rbuild: pull or build it again");
+        }
+        Ok(layout)
+    }
+
     /// Remove a name, and the image once it has none left. Returns what was done.
     pub fn remove_image(&self, reference: &str, force: bool) -> Result<Vec<String>> {
         let id = self
             .resolve_image(reference)?
             .with_context(|| format!("no such image: {reference}"))?;
-        let name = normalize(reference);
+        let name = normalize_name(reference);
         let names: Vec<String> = self
             .tags()?
             .into_iter()
@@ -166,6 +184,8 @@ impl Store {
         }
         if last && !used {
             fs::remove_dir_all(self.image_dir(&id))?;
+            // Absent for images stored by an older rbuild.
+            let _ = fs::remove_dir_all(self.layout_dir(&id));
             done.push(format!("Deleted: sha256:{id}"));
         }
         Ok(done)
@@ -201,9 +221,12 @@ mod tests {
     #[test]
     fn names_are_normalized() {
         for same in ["alpine", "alpine:latest", "docker.io/library/alpine"] {
-            assert_eq!(normalize(same), "alpine:latest");
+            assert_eq!(normalize_name(same), "alpine:latest");
         }
-        assert_eq!(normalize("localhost:5000/app"), "localhost:5000/app:latest");
-        assert_eq!(normalize("ghcr.io/me/app:1"), "ghcr.io/me/app:1");
+        assert_eq!(
+            normalize_name("localhost:5000/app"),
+            "localhost:5000/app:latest"
+        );
+        assert_eq!(normalize_name("ghcr.io/me/app:1"), "ghcr.io/me/app:1");
     }
 }

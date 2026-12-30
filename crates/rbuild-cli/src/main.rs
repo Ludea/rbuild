@@ -134,10 +134,10 @@ enum Command {
     },
     /// Push an image built by rbuild to a registry
     Push {
-        /// OCI layout directory written by `rbuild --out`
-        layout: PathBuf,
-        /// Destination, e.g. ghcr.io/me/app:1.0
-        reference: String,
+        /// Local image name, or an OCI layout directory followed by REFERENCE
+        source: String,
+        /// Destination of a layout directory, e.g. ghcr.io/me/app:1.0
+        reference: Option<String>,
         /// Image to push when the layout holds several (its `--tag` at build time)
         #[arg(long)]
         tag: Option<String>,
@@ -147,6 +147,8 @@ enum Command {
         /// Read the registry password from stdin (default: $RBUILD_REGISTRY_PASSWORD)
         #[arg(long)]
         password_stdin: bool,
+        #[command(flatten)]
+        root: RootArg,
     },
     /// Inspect or clean the build cache
     Cache {
@@ -534,6 +536,9 @@ struct BuildArgs {
     /// Write an OCI layout directory instead of storing a local image
     #[arg(short, long)]
     out: Option<PathBuf>,
+    /// Always pull base images, even when a local one has the name
+    #[arg(long)]
+    pull: bool,
     /// Name of the image (repeatable)
     #[arg(short, long)]
     tag: Vec<String>,
@@ -722,7 +727,13 @@ async fn build_command(args: BuildArgs) -> Result<()> {
         }
     }
 
+    // Without access to the store (not root), base images come from registries.
+    let local_images = match args.root.open() {
+        Ok(store) if !args.pull => store.local_layouts()?,
+        _ => BTreeMap::new(),
+    };
     let options = BuildOptions {
+        local_images,
         dockerignore: read_dockerignore(&args.file, &args.context),
         context_dir: args.context,
         build_args: args.build_args.into_iter().collect::<BTreeMap<_, _>>(),
@@ -801,12 +812,17 @@ async fn main() -> Result<()> {
     let cli = Cli::parse_from(with_default_command(std::env::args_os().collect()));
     match cli.command {
         Command::Push {
-            layout,
+            source,
             reference,
             tag,
             username,
             password_stdin,
+            root,
         } => {
+            let (layout, reference) = match reference {
+                Some(reference) => (PathBuf::from(source), reference),
+                None => (root.open()?.layout_of(&source)?, source),
+            };
             let credentials = registry_credentials(&reference, username, password_stdin)?;
             let digest = push(&layout, &reference, tag.as_deref(), credentials.as_ref()).await?;
             println!("pushed {reference} ({digest})");
@@ -1022,7 +1038,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Command::Push { ref reference, .. } if reference == "localhost:5000/app:1"
+            Command::Push { ref reference, .. } if reference.as_deref() == Some("localhost:5000/app:1")
         ));
     }
 }

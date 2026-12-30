@@ -187,6 +187,7 @@ impl Store {
             "runtime",
             "volumes",
             "tags",
+            "layouts",
         ] {
             fs::create_dir_all(root.join(dir)).with_context(|| {
                 format!("cannot create {} (are you root?)", root.join(dir).display())
