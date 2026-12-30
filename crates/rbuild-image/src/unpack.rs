@@ -18,6 +18,8 @@ fn open(media_type: &str, path: &Path) -> Result<Archive<Box<dyn Read>>> {
     );
     let reader: Box<dyn Read> = if media_type.ends_with("gzip") {
         Box::new(GzDecoder::new(file))
+    } else if media_type.ends_with("zstd") {
+        Box::new(zstd::stream::read::Decoder::new(file)?)
     } else {
         Box::new(file)
     };

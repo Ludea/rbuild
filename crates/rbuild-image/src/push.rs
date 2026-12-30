@@ -266,12 +266,16 @@ fn credentials_in(config: &Path, registry: &str) -> Option<Credentials> {
     None
 }
 
+pub(crate) fn docker_config_dir() -> Option<PathBuf> {
+    env::var_os("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".docker")))
+}
+
 /// Credentials stored by `docker login` (`$DOCKER_CONFIG` or `~/.docker`) for
 /// `registry`, credential helpers (`credsStore`, `credHelpers`) included.
 pub fn credentials_from_docker_config(registry: &str) -> Option<Credentials> {
-    let dir = env::var_os("DOCKER_CONFIG")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".docker")))?;
+    let dir = docker_config_dir()?;
     credentials_in(&dir.join("config.json"), registry)
 }
 

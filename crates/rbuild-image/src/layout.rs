@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub const OCI_LAYER_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const OCI_LAYER_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 const OCI_LAYER_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
@@ -147,6 +148,8 @@ pub fn finish_layer(store: &BlobStore, raw_tar: &Path, created_by: &str) -> Resu
 fn normalize_media_type(mt: &str) -> &str {
     if mt.ends_with("gzip") {
         OCI_LAYER_GZIP
+    } else if mt.ends_with("zstd") {
+        OCI_LAYER_ZSTD
     } else {
         OCI_LAYER_TAR
     }

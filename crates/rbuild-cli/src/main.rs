@@ -10,6 +10,8 @@ use std::{
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use rbuild_build::{build, parse_size, BuildOptions, Cache, DefaultNetwork, SecretSource};
+use rbuild_exec::tty::read_secret;
+use rbuild_image::login::{login, logout};
 use rbuild_image::push::{credentials_from_docker_config, push, registry_of, Credentials};
 use rbuild_runtime::{
     self as runtime, Container, CreateOptions, ExecOptions, ImageInfo, LimitOptions, Network,
@@ -159,6 +161,23 @@ enum Command {
         password_stdin: bool,
         #[command(flatten)]
         root: RootArg,
+    },
+    /// Log in to a registry
+    Login {
+        /// Registry host (default: Docker Hub)
+        server: Option<String>,
+        #[arg(short, long)]
+        username: Option<String>,
+        /// Visible to other users: prefer --password-stdin
+        #[arg(short, long)]
+        password: Option<String>,
+        #[arg(long, conflicts_with = "password")]
+        password_stdin: bool,
+    },
+    /// Log out from a registry
+    Logout {
+        /// Registry host (default: Docker Hub)
+        server: Option<String>,
     },
     /// Inspect or clean the build cache
     Cache {
@@ -693,6 +712,37 @@ fn registry_credentials(
     Ok(Some(Credentials { username, password }))
 }
 
+/// What `login` was not given on the command line is asked for.
+fn ask_credentials(
+    username: Option<String>,
+    password: Option<String>,
+    password_stdin: bool,
+) -> Result<Credentials> {
+    let interactive = std::io::stdin().is_terminal();
+    let username = match username {
+        Some(username) => username,
+        None if interactive && !password_stdin => {
+            eprint!("Username: ");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            line.trim().to_owned()
+        }
+        None => bail!("--username is needed"),
+    };
+    let password = match password {
+        Some(password) => password,
+        None if password_stdin => std::io::read_to_string(std::io::stdin())?
+            .trim_end()
+            .to_owned(),
+        None if interactive => read_secret("Password: ")?,
+        None => bail!("--password-stdin is needed without a terminal"),
+    };
+    if username.is_empty() || password.is_empty() {
+        bail!("the username and the password must not be empty");
+    }
+    Ok(Credentials { username, password })
+}
+
 fn cache_command(action: CacheCommand) -> Result<()> {
     match action {
         CacheCommand::Prune {
@@ -799,6 +849,8 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "exec",
         "images",
         "inspect",
+        "login",
+        "logout",
         "pull",
         "tag",
         "rmi",
@@ -840,6 +892,26 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Cache { action } => cache_command(action),
+        Command::Login {
+            server,
+            username,
+            password,
+            password_stdin,
+        } => {
+            let credentials = ask_credentials(username, password, password_stdin)?;
+            login(server.as_deref(), &credentials).await?;
+            println!("Login Succeeded");
+            Ok(())
+        }
+        Command::Logout { server } => {
+            let name = server.as_deref().unwrap_or("Docker Hub");
+            if logout(server.as_deref())? {
+                println!("Removing login credentials for {name}");
+            } else {
+                println!("Not logged in to {name}");
+            }
+            Ok(())
+        }
         Command::Build(args) => build_command(args).await,
         Command::Run(args) => run_command(args).await,
         Command::Exec(args) => exec_command(args),

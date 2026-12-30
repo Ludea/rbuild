@@ -93,15 +93,17 @@ pub(crate) fn protocol_for(registry: &str) -> ClientProtocol {
     }
 }
 
-const ACCEPTED_MEDIA_TYPES: [&str; 3] = [
+const ACCEPTED_MEDIA_TYPES: [&str; 5] = [
     manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
     manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
     manifest::IMAGE_LAYER_MEDIA_TYPE,
+    "application/vnd.oci.image.layer.v1.tar+zstd",
+    "application/vnd.docker.image.rootfs.diff.tar.zstd",
 ];
 
 /// Pull an image anonymously for `platform`. Layers are streamed straight into
-/// `store` (and skipped when the store already has them); only gzip and
-/// uncompressed layers are accepted.
+/// `store` (and skipped when the store already has them); only gzip, zstd
+/// and uncompressed layers are accepted.
 pub async fn pull(reference: &str, platform: &Platform, store: &BlobStore) -> Result<PulledImage> {
     let reference: Reference = reference.parse().context("invalid image reference")?;
 

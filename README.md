@@ -75,7 +75,8 @@ name before pulling; `rbuild tag ./image app:1.0` names a built layout. `FROM` a
 
 `rbuild inspect NAME` shows containers and images as Docker-like JSON; `-f` takes
 `{{.Field}}` and `{{json .Field}}`. Registry credentials come from `docker login`,
-credential helpers included.
+credential helpers included. `rbuild login`
+and `logout` write them, and zstd layers can be pulled, unpacked and pushed.
 
 `rbuild exec [-i] [-t] [-d] [-e] [-w] [-u] NAME CMD` runs a command in a running
 container. `-it` gives a terminal, for `run` and `exec`.
@@ -121,7 +122,7 @@ step needs the filesystem, so a fully cached build unpacks nothing.
 - The RUN network is a private bridge (`rbuild0`, 10.88.0.0/16, NAT through iptables or
   nft, IPv4 only), configured with `ip`/`iptables` rather than netlink.
 - Git over SSH is not supported (use https URLs).
-- Layers are gzip or uncompressed (no zstd); pulls are anonymous or use `docker login`.
+- Built layers are gzip; gzip, zstd and uncompressed bases are read. Pulls are anonymous or use `docker login`.
 - Namespaces left by a build that was killed are removed by the next build.
 
 ## Layout

@@ -37,6 +37,30 @@ impl RawMode {
     }
 }
 
+/// Print `prompt` and read a line from the terminal without showing it.
+pub fn read_secret(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    // SAFETY: termios is plain data, filled by tcgetattr.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `saved` is a valid termios to write to.
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } != 0 {
+        bail!("cannot read the terminal settings");
+    }
+    let mut silent = saved;
+    silent.c_lflag &= !libc::ECHO;
+    // SAFETY: `silent` is an initialized termios.
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &silent) } != 0 {
+        bail!("cannot hide the input");
+    }
+    let restore = RawMode(saved);
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line);
+    drop(restore);
+    eprintln!();
+    read?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
 impl Drop for RawMode {
     fn drop(&mut self) {
         // SAFETY: the settings come from tcgetattr.
