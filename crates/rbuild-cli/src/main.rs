@@ -10,8 +10,8 @@ use std::{
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use rbuild_build::{
-    build, clone_context, is_git_context, parse_size, BuildOptions, Cache, DefaultNetwork,
-    SecretSource,
+    build, clone_context, download_context, is_git_context, parse_size, unpack_context,
+    BuildOptions, Cache, DefaultNetwork, SecretSource,
 };
 use rbuild_exec::tty::read_secret;
 use rbuild_image::login::{login, logout};
@@ -559,10 +559,10 @@ fn print_containers(containers: &[Container], quiet: bool) {
 
 #[derive(Args)]
 struct BuildArgs {
-    /// Build context: a directory or a git URL (`URL[#REF[:SUBDIR]]`)
+    /// Build context: a directory, a git URL, an archive URL, or `-` for stdin
     #[arg(default_value = ".")]
     context: PathBuf,
-    /// Dockerfile path (default: `Dockerfile` in the context)
+    /// Dockerfile path, or `-` for stdin (default: `Dockerfile` in the context)
     #[arg(short, long)]
     file: Option<PathBuf>,
     /// Write an OCI layout directory instead of storing a local image
@@ -774,13 +774,78 @@ fn cache_command(action: CacheCommand) -> Result<()> {
     Ok(())
 }
 
-/// The clone of a git context, removed when dropped.
+/// A fetched context, removed when dropped.
 struct Checkout(PathBuf);
 
 impl Drop for Checkout {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// `file` inside a fetched context, never outside of it.
+fn dockerfile_in(context: &Path, file: Option<&Path>) -> Result<PathBuf> {
+    let file = file.unwrap_or(Path::new("Dockerfile"));
+    if file.as_os_str() == "-" {
+        return Ok(file.to_owned());
+    }
+    let file = context.join(file);
+    if !file
+        .canonicalize()
+        .with_context(|| format!("cannot read {}", file.display()))?
+        .starts_with(context.canonicalize()?)
+    {
+        bail!("the Dockerfile is outside of the context");
+    }
+    Ok(file)
+}
+
+/// The context directory and the Dockerfile, fetching the context when it is
+/// not a local directory.
+fn prepare_context(args: &BuildArgs, ssh: bool) -> Result<(PathBuf, PathBuf, Option<Checkout>)> {
+    let remote = args.context.to_str().filter(|_| !args.context.exists());
+    let stdin = args.context.as_os_str() == "-";
+    let git = remote.filter(|c| is_git_context(c));
+    let archive = remote.filter(|c| c.starts_with("https://") || c.starts_with("http://"));
+    if !stdin && git.is_none() && archive.is_none() {
+        let file = match &args.file {
+            Some(file) => file.clone(),
+            None => args.context.join("Dockerfile"),
+        };
+        return Ok((args.context.clone(), file, None));
+    }
+
+    let name = format!("rbuild-context-{}", std::process::id());
+    let checkout = Checkout(args.work.with_file_name(name));
+    if let Some(url) = git {
+        let token = args
+            .secret
+            .iter()
+            .find(|(id, _)| id == "GIT_AUTH_TOKEN")
+            .map(|(_, secret)| secret);
+        let context = clone_context(url, &checkout.0, token, ssh)?;
+        let file = dockerfile_in(&context, args.file.as_deref())?;
+        return Ok((context, file, Some(checkout)));
+    }
+
+    fs::create_dir_all(&checkout.0)?;
+    let input = checkout.0.join("input");
+    match archive {
+        Some(url) if !stdin => download_context(url, &input)?,
+        _ => {
+            if args.file.as_deref() == Some(Path::new("-")) {
+                bail!("stdin cannot be both the context and the Dockerfile");
+            }
+            std::io::copy(&mut std::io::stdin().lock(), &mut fs::File::create(&input)?)?;
+        }
+    }
+    let context = checkout.0.join("context");
+    let file = if unpack_context(&input, &context)? {
+        dockerfile_in(&context, args.file.as_deref())?
+    } else {
+        context.join("Dockerfile")
+    };
+    Ok((context, file, Some(checkout)))
 }
 
 async fn build_command(args: BuildArgs) -> Result<()> {
@@ -790,43 +855,13 @@ async fn build_command(args: BuildArgs) -> Result<()> {
         std::env::set_var("SSH_AUTH_SOCK", sock);
     }
 
-    let url = args
-        .context
-        .to_str()
-        .filter(|c| !args.context.exists() && is_git_context(c));
-    // `_checkout` keeps the clone until the end of the build.
-    let (context, file, _checkout) = match url {
-        Some(url) => {
-            let name = format!("rbuild-context-{}", std::process::id());
-            let checkout = Checkout(args.work.with_file_name(name));
-            let token = args
-                .secret
-                .iter()
-                .find(|(id, _)| id == "GIT_AUTH_TOKEN")
-                .map(|(_, secret)| secret);
-            let context = clone_context(url, &checkout.0, token, ssh_sock.is_some())?;
-            // Relative to the repository, and never outside of it.
-            let file = context.join(args.file.as_deref().unwrap_or(Path::new("Dockerfile")));
-            if !file
-                .canonicalize()
-                .with_context(|| format!("cannot read {}", file.display()))?
-                .starts_with(context.canonicalize()?)
-            {
-                bail!("the Dockerfile is outside of the repository");
-            }
-            (context, file, Some(checkout))
-        }
-        None => {
-            let file = match &args.file {
-                Some(file) => file.clone(),
-                None => args.context.join("Dockerfile"),
-            };
-            (args.context.clone(), file, None)
-        }
+    // `_checkout` keeps a downloaded context until the end of the build.
+    let (context, file, _checkout) = prepare_context(&args, ssh_sock.is_some())?;
+    let source = if file.as_os_str() == "-" {
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?
     };
-
-    let source =
-        fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
     let dockerfile = rbuild_parser::parse(&source)
         .with_context(|| format!("cannot parse {}", file.display()))?;
 

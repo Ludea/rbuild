@@ -25,7 +25,8 @@ rbuild cache prune --older-than 7d --max-size 10G  # clean the cache
 
 `CONTEXT` is a directory or a git URL (`https://host/repo.git#ref:subdir`, SSH
 with `--ssh default`, `github.com/owner/repo`); `GIT_AUTH_TOKEN` is read from
-`--secret`. Without `--out`, the image is stored locally: `rbuild build -t app . && rbuild run app`.
+`--secret`. It can also be the URL of a tar archive, or `-` to read an archive or
+a Dockerfile from stdin; `-f -` reads the Dockerfile from stdin. Without `--out`, the image is stored locally: `rbuild build -t app . && rbuild run app`.
 
 | Option | Meaning |
 | --- | --- |

@@ -277,7 +277,7 @@ fn url_file_name(url: &str) -> Option<String> {
     path.rsplit('/').find(|s| !s.is_empty()).map(String::from)
 }
 
-fn download(url: &str, dest: &Path) -> Result<()> {
+pub(crate) fn download(url: &str, dest: &Path) -> Result<()> {
     let mut response = ureq::get(url)
         .call()
         .with_context(|| format!("cannot download {url}"))?;
@@ -338,7 +338,7 @@ fn expand_glob(job: &CopyJob, pattern: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// The content of `path`, decompressed according to its first bytes.
-fn decompressed(path: &Path) -> Result<Box<dyn Read>> {
+pub(crate) fn decompressed(path: &Path) -> Result<Box<dyn Read>> {
     let mut head = Vec::new();
     fs::File::open(path)?.take(6).read_to_end(&mut head)?;
     let file = fs::File::open(path)?;
@@ -356,7 +356,7 @@ fn decompressed(path: &Path) -> Result<Box<dyn Read>> {
 }
 
 /// Whether `path` is a tar archive, plain or compressed.
-fn is_tar(path: &Path) -> Result<bool> {
+pub(crate) fn is_tar(path: &Path) -> Result<bool> {
     let mut block = [0u8; 512];
     Ok(decompressed(path)?.read_exact(&mut block).is_ok() && &block[257..262] == b"ustar")
 }
@@ -772,6 +772,23 @@ mod tests {
     use flate2::read::GzDecoder;
 
     use super::*;
+
+    #[test]
+    fn file_contexts_are_archives_or_dockerfiles() {
+        let dir = scratch("context");
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_path_with_name(dir.join("src/a.txt"), "a.txt")
+            .unwrap();
+        fs::write(dir.join("ctx.tar"), builder.into_inner().unwrap()).unwrap();
+        assert!(crate::unpack_context(&dir.join("ctx.tar"), &dir.join("one")).unwrap());
+        assert!(dir.join("one/a.txt").is_file());
+
+        fs::write(dir.join("plain"), "FROM scratch\n").unwrap();
+        assert!(!crate::unpack_context(&dir.join("plain"), &dir.join("two")).unwrap());
+        assert!(dir.join("two/Dockerfile").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn every_compression_is_recognized() {

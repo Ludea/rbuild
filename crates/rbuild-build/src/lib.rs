@@ -131,6 +131,25 @@ pub fn clone_context(
     Ok(root)
 }
 
+/// Download a remote context to the file `dest`.
+pub fn download_context(url: &str, dest: &Path) -> Result<()> {
+    copy::download(url, dest)
+}
+
+/// A context given as a file: a tar archive, compressed or not, is unpacked into
+/// `dir` (returns `true`); anything else is a Dockerfile without a context.
+pub fn unpack_context(input: &Path, dir: &Path) -> Result<bool> {
+    fs::create_dir_all(dir)?;
+    if copy::is_tar(input)? {
+        let mut archive = tar::Archive::new(copy::decompressed(input)?);
+        archive.set_preserve_permissions(true);
+        archive.unpack(dir).context("cannot unpack the context")?;
+        return Ok(true);
+    }
+    fs::copy(input, dir.join("Dockerfile"))?;
+    Ok(false)
+}
+
 /// Build the target stage and write the image to `out` (OCI layout).
 /// Returns the manifest digest.
 pub async fn build(df: &Dockerfile, opts: &BuildOptions, out: &Path, tag: &str) -> Result<String> {
