@@ -1078,3 +1078,139 @@ CMD ["sh", "-c", "echo $GREETING from $(pwd); ip -4 addr show eth0 | grep -q 'in
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// The first line a TCP server on `address` sends, if it answers.
+fn first_line(address: &str) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+
+    let stream = std::net::TcpStream::connect(address).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    Some(line)
+}
+
+/// -p, exec, -t, -i, resource limits and local names on real containers.
+#[test]
+#[ignore = "needs root, overlayfs, cgroups v2 and network access"]
+fn privileged_ports_exec_tty_and_limits() {
+    let root = scratch("features");
+    let ctx = root.join("ctx");
+    write(
+        &ctx.join("Dockerfile"),
+        "FROM public.ecr.aws/docker/library/alpine:3.20\nEXPOSE 80\n",
+    );
+    expect_success(&rbuild(&ctx, &root, "out", &[]));
+    let image = root.join("out").display().to_string();
+    let runtime = root.join("runtime").display().to_string();
+    let ctl = |command: &str, rest: &[&str]| -> Output {
+        let mut args = vec![command, "--root", runtime.as_str()];
+        args.extend_from_slice(rest);
+        rbuild_raw(&args)
+    };
+    let success = |command: &str, rest: &[&str]| -> String {
+        let output = ctl(command, rest);
+        expect_success(&output);
+        stdout_of(&output)
+    };
+
+    success("tag", &[&image, "e2e:1"]);
+    assert!(success("images", &[]).contains("e2e"));
+
+    // Limits, read from inside the container's own cgroup.
+    let limits = success(
+        "run",
+        &[
+            "--rm",
+            "-m",
+            "64m",
+            "--cpus",
+            "0.5",
+            "--pids-limit",
+            "50",
+            "e2e:1",
+            "cat",
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/cpu.max",
+            "/sys/fs/cgroup/pids.max",
+        ],
+    );
+    assert_eq!(limits, "67108864\n50000 100000\n50\n");
+
+    // A terminal only with -t.
+    let tty = success("run", &["--rm", "-t", "e2e:1", "tty"]);
+    assert!(tty.contains("/dev/pts/"), "{tty}");
+    let no_tty = ctl("run", &["--rm", "e2e:1", "tty"]);
+    assert_eq!(no_tty.status.code(), Some(1));
+
+    success(
+        "run",
+        &[
+            "-d",
+            "--name",
+            "web",
+            "-p",
+            "127.0.0.1::80",
+            "e2e:1",
+            "sh",
+            "-c",
+            "while true; do echo pong | nc -l -p 80; done",
+        ],
+    );
+
+    // The published port, on the random host port.
+    let mapping = success("port", &["web"]);
+    let address = mapping
+        .trim()
+        .strip_prefix("80/tcp -> ")
+        .unwrap_or_else(|| panic!("unexpected mapping {mapping:?}"))
+        .to_owned();
+    wait_for("the published port", || {
+        first_line(&address).as_deref() == Some("pong\n")
+    });
+    let running = success("inspect", &["-f", "{{.State.Running}}", "web"]);
+    assert_eq!(running, "true\n");
+
+    // exec: output, exit code, environment, directory, user, terminal.
+    let output = ctl(
+        "exec",
+        &[
+            "-e",
+            "WHO=me",
+            "-w",
+            "/tmp",
+            "web",
+            "sh",
+            "-c",
+            "echo $WHO in $(pwd); exit 4",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(4), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "me in /tmp\n");
+    assert_eq!(
+        success("exec", &["-u", "nobody", "web", "id", "-un"]),
+        "nobody\n"
+    );
+    assert!(success("exec", &["-t", "web", "tty"]).contains("/dev/pts/"));
+
+    // exec -i forwards stdin.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rbuild"))
+        .args(["exec", "--root", &runtime, "-i", "web", "head", "-n", "1"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"piped\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(stdout_of(&output), "piped\n");
+
+    success("rm", &["-f", "web"]);
+    assert_eq!(first_line(&address), None);
+    success("rmi", &["e2e:1"]);
+    assert!(!success("images", &[]).contains("e2e"));
+
+    let _ = fs::remove_dir_all(&root);
+}
