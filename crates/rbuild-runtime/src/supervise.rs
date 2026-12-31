@@ -8,7 +8,7 @@ use rbuild_build::resolve_user;
 use rbuild_exec::{
     net::{self, BridgeNet},
     overlay::{self, Overlay},
-    run::{forward_signals, send_signal, start_in_bundle, Io},
+    run::{capabilities, forward_signals, send_signal, start_in_bundle, Io, Sandbox},
     step::{MountSpec, NetworkMode, RunSpec},
     tty,
 };
@@ -134,14 +134,14 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
         terminal: config.tty,
         stdin: config.interactive,
     };
-    let mut running = start_in_bundle(
-        &bundle,
-        &runtime,
-        &config.id,
-        &spec,
-        io,
-        &config.limits.resources(),
-    )?;
+    let resources = config.limits.resources();
+    let capabilities = capabilities(&config.cap_add, &config.cap_drop)?;
+    let sandbox = Sandbox {
+        resources: &resources,
+        capabilities: &capabilities,
+        privileged: config.privileged,
+    };
+    let mut running = start_in_bundle(&bundle, &runtime, &config.id, &spec, io, Some(&sandbox))?;
 
     // The proxy threads start after libcontainer has forked.
     state.ports = listeners.iter().map(|(port, _)| *port).collect();

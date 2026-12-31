@@ -59,6 +59,9 @@ pub struct CreateOptions {
     pub tty: bool,
     pub interactive: bool,
     pub limits: LimitOptions,
+    pub privileged: bool,
+    pub cap_add: Vec<String>,
+    pub cap_drop: Vec<String>,
     pub auto_remove: bool,
 }
 
@@ -128,6 +131,8 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
         }
     }
     let limits = options.limits.resolve()?;
+    // Fail on a mistyped name before anything is created.
+    run::capabilities(&options.cap_add, &options.cap_drop)?;
     let image = image::prepare(store, &options.image, options.tag.as_deref()).await?;
     let config = &image.config["config"];
 
@@ -211,6 +216,10 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
         tty: options.tty,
         interactive: options.interactive,
         limits,
+        privileged: options.privileged,
+        cap_add: options.cap_add.clone(),
+        cap_drop: options.cap_drop.clone(),
+        stop_signal: config["StopSignal"].as_str().map(String::from),
         auto_remove: options.auto_remove,
         created: state::now(),
     })?;
@@ -287,7 +296,12 @@ pub fn stop(store: &Store, id: &str, timeout: Duration) -> Result<()> {
         return Ok(());
     };
     if !timeout.is_zero() {
-        send_signal(pid, false)?;
+        // SIGTERM unless the image declares another one.
+        let stop_signal = container.config.stop_signal.as_deref();
+        // Real-time signals are not handled: fall back to SIGTERM for them.
+        let signal = run::parse_signal(stop_signal.unwrap_or("SIGTERM"))
+            .or_else(|_| run::parse_signal("SIGTERM"))?;
+        run::signal_process(pid, signal)?;
         if wait_stopped(store, id, timeout) {
             return Ok(());
         }
@@ -328,6 +342,21 @@ pub(crate) fn remove_anonymous_volumes(store: &Store, config: &ContainerConfig) 
     }
 }
 
+/// Send `signal` (`KILL`, `SIGHUP`, `1`...) to the process of a running container.
+pub fn kill(store: &Store, id: &str, signal: &str) -> Result<()> {
+    let container = store.load(id)?;
+    let running = container.state.status == Status::Running;
+    let Some(pid) = container.state.pid.filter(|_| running) else {
+        bail!("container {} is not running", container.config.name);
+    };
+    let signal = run::parse_signal(signal)?;
+    run::signal_process(pid, signal)?;
+    if signal == run::parse_signal("KILL")? && !wait_stopped(store, id, Duration::from_secs(10)) {
+        bail!("container {id} did not stop");
+    }
+    Ok(())
+}
+
 /// A command for [`exec`].
 pub struct ExecOptions {
     pub args: Vec<String>,
@@ -357,6 +386,7 @@ pub fn exec(store: &Store, id: &str, options: ExecOptions) -> Result<i32> {
         default_term(&mut env, &container.config.env);
     }
     let spec = ExecSpec {
+        bundle: store.container_dir(id).join("bundle"),
         args: options.args,
         env,
         cwd: options.workdir,

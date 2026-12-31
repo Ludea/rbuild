@@ -1,8 +1,7 @@
 use std::{
-    collections::HashMap,
     fs::{self, File},
     os::fd::OwnedFd,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicI32, Ordering},
 };
 
@@ -29,7 +28,7 @@ use crate::{
 
 /// Build config.json from oci-spec's default runtime spec, patched via JSON
 /// so we only depend on the serialized field names.
-fn spec_json(run: &RunSpec, terminal: bool, resources: &Value) -> Result<Value> {
+fn spec_json(run: &RunSpec, terminal: bool, sandbox: Option<&Sandbox>) -> Result<Value> {
     let mut spec = serde_json::to_value(oci_spec::runtime::Spec::default())?;
 
     spec["root"] = json!({ "path": "rootfs", "readonly": false });
@@ -89,10 +88,33 @@ fn spec_json(run: &RunSpec, terminal: bool, resources: &Value) -> Result<Value> 
         }
     }
 
+    // Docker's defaults, not those of the OCI template.
+    let privileged = sandbox.is_some_and(|s| s.privileged);
+    let caps: Vec<&str> = match sandbox {
+        Some(s) if !privileged => s.capabilities.iter().map(String::as_str).collect(),
+        None if !run.insecure => DEFAULT_CAPABILITIES.to_vec(),
+        _ => ALL_CAPABILITIES.to_vec(),
+    };
+    // `RUN --security=insecure` keeps them whatever the user is.
+    let uid = match run.user {
+        Some((uid, _)) if !run.insecure => uid,
+        _ => 0,
+    };
+    spec["process"]["capabilities"] = process_capabilities(&json!(caps), uid);
+    spec["process"]["noNewPrivileges"] = json!(false);
+    if let Some(process) = spec["process"].as_object_mut() {
+        // Inherited from rbuild, as from the Docker daemon.
+        process.remove("rlimits");
+    }
+
     // Added next to the default device rules.
-    if let Some(resources) = resources.as_object() {
+    if let Some(resources) = sandbox.and_then(|s| s.resources.as_object()) {
         for (name, limits) in resources {
             spec["linux"]["resources"][name] = limits.clone();
+        }
+        // Non-root users may listen on any port of the container's own network.
+        if !matches!(run.network, NetworkMode::Host) {
+            spec["linux"]["sysctl"] = json!({ "net.ipv4.ip_unprivileged_port_start": "0" });
         }
         // Containers (not RUN steps) see their own cgroup, not the host's tree.
         if let Some(ns) = spec["linux"]["namespaces"].as_array_mut() {
@@ -111,21 +133,103 @@ fn spec_json(run: &RunSpec, terminal: bool, resources: &Value) -> Result<Value> 
         }
     }
 
-    if run.insecure {
-        let caps = json!(ALL_CAPABILITIES);
-        spec["process"]["capabilities"] = json!({
-            "bounding": caps,
-            "effective": caps,
-            "permitted": caps,
-            "inheritable": caps,
-            "ambient": [],
-        });
+    if run.insecure || privileged {
+        // `--privileged` also gets a writable /sys.
+        if privileged {
+            for mount in spec["mounts"].as_array_mut().into_iter().flatten() {
+                let writable =
+                    mount["destination"] == "/sys" || mount["destination"] == "/sys/fs/cgroup";
+                if let Some(options) = mount["options"].as_array_mut() {
+                    if writable {
+                        options.retain(|o| o != "ro");
+                    }
+                }
+            }
+        }
         spec["linux"]["maskedPaths"] = json!([]);
         spec["linux"]["readonlyPaths"] = json!([]);
         spec["linux"]["resources"]["devices"] = json!([{ "allow": true, "access": "rwm" }]);
     }
 
     Ok(spec)
+}
+
+/// The capabilities Docker gives a container.
+const DEFAULT_CAPABILITIES: &[&str] = &[
+    "CAP_AUDIT_WRITE",
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_MKNOD",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_RAW",
+    "CAP_SETFCAP",
+    "CAP_SETGID",
+    "CAP_SETPCAP",
+    "CAP_SETUID",
+    "CAP_SYS_CHROOT",
+];
+
+/// A non-root user only keeps them in its bounding set, as with Docker.
+fn process_capabilities(caps: &Value, uid: u32) -> Value {
+    let held = if uid == 0 { caps.clone() } else { json!([]) };
+    json!({
+        "bounding": caps,
+        "effective": held,
+        "permitted": held,
+        "inheritable": [],
+        "ambient": [],
+    })
+}
+
+/// `--cap-add` and `--cap-drop`: names with or without `CAP_`, or `ALL`.
+pub fn capabilities(add: &[String], drop: &[String]) -> Result<Vec<String>> {
+    let names = |list: &[String]| -> Result<Vec<String>> {
+        list.iter()
+            .map(|name| {
+                let upper = name.to_ascii_uppercase();
+                if upper == "ALL" {
+                    return Ok(upper);
+                }
+                let full = format!("CAP_{}", upper.trim_start_matches("CAP_"));
+                if !ALL_CAPABILITIES.contains(&full.as_str()) {
+                    bail!("unknown capability {name:?}");
+                }
+                Ok(full)
+            })
+            .collect()
+    };
+    let (add, drop) = (names(add)?, names(drop)?);
+    let all = |list: &[String]| list.iter().any(|c| c == "ALL");
+    let base = if all(&add) {
+        ALL_CAPABILITIES
+    } else if all(&drop) {
+        &[]
+    } else {
+        DEFAULT_CAPABILITIES
+    };
+    let mut caps: Vec<String> = base
+        .iter()
+        .map(|c| (*c).to_owned())
+        .filter(|c| !drop.contains(c))
+        .collect();
+    for cap in add {
+        if cap != "ALL" && !caps.contains(&cap) {
+            caps.push(cap);
+        }
+    }
+    Ok(caps)
+}
+
+/// What `run` sets on a container and not on a RUN step.
+pub struct Sandbox<'a> {
+    /// `linux.resources` entries: the cgroup limits.
+    pub resources: &'a Value,
+    /// See [`capabilities`].
+    pub capabilities: &'a [String],
+    pub privileged: bool,
 }
 
 const ALL_CAPABILITIES: &[&str] = &[
@@ -278,7 +382,7 @@ pub fn start_in_bundle(
     id: &str,
     run: &RunSpec,
     io: Io,
-    resources: &Value,
+    sandbox: Option<&Sandbox>,
 ) -> Result<Running> {
     // Mount point for the resolv.conf bind mount.
     let resolv = bundle.join("rootfs/etc/resolv.conf");
@@ -289,7 +393,7 @@ pub fn start_in_bundle(
 
     fs::write(
         bundle.join("config.json"),
-        serde_json::to_vec_pretty(&spec_json(run, io.terminal, resources)?)?,
+        serde_json::to_vec_pretty(&spec_json(run, io.terminal, sandbox)?)?,
     )?;
     fs::create_dir_all(state_root)?;
 
@@ -326,12 +430,37 @@ pub fn run_in_bundle(bundle: &Path, state_root: &Path, id: &str, run: &RunSpec) 
         terminal: false,
         stdin: true,
     };
-    let running = start_in_bundle(bundle, state_root, id, run, io, &Value::Null)?;
+    let running = start_in_bundle(bundle, state_root, id, run, io, None)?;
     running.wait()
+}
+
+/// The number of a signal given as `SIGHUP`, `HUP` or `1`.
+pub fn parse_signal(name: &str) -> Result<i32> {
+    let upper = name.to_ascii_uppercase();
+    let signal = match upper.parse::<i32>() {
+        Ok(number) => Signal::try_from(number).ok(),
+        Err(_) => format!("SIG{}", upper.trim_start_matches("SIG"))
+            .parse::<Signal>()
+            .ok(),
+    };
+    signal
+        .map(|s| s as i32)
+        .with_context(|| format!("invalid signal {name:?}"))
+}
+
+/// Send the signal numbered `signal`. A process already gone is not an error.
+pub fn signal_process(pid: i32, signal: i32) -> Result<()> {
+    let signal = Signal::try_from(signal).context("invalid signal")?;
+    match kill(Pid::from_raw(pid), signal) {
+        Ok(()) | Err(Errno::ESRCH) => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("cannot signal process {pid}")),
+    }
 }
 
 /// A command to run in a running container.
 pub struct ExecSpec {
+    /// The bundle of the running container.
+    pub bundle: PathBuf,
     pub args: Vec<String>,
     /// `KEY=VALUE`, overriding the container's environment.
     pub env: Vec<String>,
@@ -341,6 +470,32 @@ pub struct ExecSpec {
     pub tty: bool,
     pub interactive: bool,
     pub detach: bool,
+}
+
+/// The container's process with what `exec` overrides.
+fn exec_process(exec: &ExecSpec) -> Result<Value> {
+    let config = fs::read(exec.bundle.join("config.json")).context("cannot read the bundle")?;
+    let config: Value = serde_json::from_slice(&config)?;
+    let mut process = config["process"].clone();
+
+    let key = |entry: &str| entry.split('=').next().unwrap_or_default().to_owned();
+    let mut env: Vec<String> = serde_json::from_value(process["env"].clone())?;
+    for entry in &exec.env {
+        env.retain(|e| key(e) != key(entry));
+        env.push(entry.clone());
+    }
+    process["args"] = json!(exec.args);
+    process["env"] = json!(env);
+    process["terminal"] = json!(exec.tty && !exec.detach);
+    if let Some(cwd) = &exec.cwd {
+        process["cwd"] = json!(cwd);
+    }
+    if let Some((uid, gid)) = exec.user {
+        process["user"] = json!({ "uid": uid, "gid": gid });
+        let bounding = process["capabilities"]["bounding"].clone();
+        process["capabilities"] = process_capabilities(&bounding, uid);
+    }
+    Ok(process)
 }
 
 /// Run a command in the namespaces and cgroup of the running container `id`.
@@ -362,22 +517,18 @@ pub fn exec(state_root: &Path, id: &str, exec: &ExecSpec) -> Result<i32> {
         forward_signals()?;
     }
 
-    let env: HashMap<String, String> = exec
-        .env
-        .iter()
-        .filter_map(|e| e.split_once('='))
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
-    let (pid, terminal) = builder
+    let process = exec
+        .bundle
+        .join(format!("exec-{}.json", std::process::id()));
+    fs::write(&process, serde_json::to_vec(&exec_process(exec)?)?)?;
+    let built = builder
         .as_tenant()
-        .with_container_args(exec.args.clone())
-        .with_env(env)
-        .with_cwd(exec.cwd.clone())
-        .with_user(exec.user.map(|(uid, _)| uid))
-        .with_group(exec.user.map(|(_, gid)| gid))
+        .with_process(Some(&process))
         .with_tty(exec.tty && !exec.detach)
         .with_detach(exec.detach)
-        .build()?;
+        .build();
+    let _ = fs::remove_file(&process);
+    let (pid, terminal) = built?;
     if exec.detach {
         return Ok(0);
     }
@@ -390,4 +541,20 @@ pub fn exec(state_root: &Path, id: &str, exec: &ExecSpec) -> Result<i32> {
         session.finish();
     }
     Ok(code)
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn add_and_drop() {
+        let list = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
+        assert_eq!(capabilities(&[], &[]).unwrap().len(), 14);
+        let only = capabilities(&list(&["net_admin"]), &list(&["all"])).unwrap();
+        assert_eq!(only, ["CAP_NET_ADMIN"]);
+        let most = capabilities(&list(&["ALL"]), &list(&["CAP_CHOWN"])).unwrap();
+        assert_eq!(most.len(), ALL_CAPABILITIES.len() - 1);
+        assert!(capabilities(&list(&["NOPE"]), &[]).is_err());
+    }
 }

@@ -56,6 +56,25 @@ enum Command {
         #[command(flatten)]
         root: RootArg,
     },
+    /// Stop containers, then start them again
+    Restart {
+        #[arg(required = true)]
+        containers: Vec<String>,
+        /// Seconds to wait before SIGKILL
+        #[arg(short = 't', long, default_value_t = 10)]
+        time: u64,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Send a signal to running containers
+    Kill {
+        #[arg(required = true)]
+        containers: Vec<String>,
+        #[arg(short, long, default_value = "KILL")]
+        signal: String,
+        #[command(flatten)]
+        root: RootArg,
+    },
     /// Start stopped containers, with the files they had
     Start {
         #[arg(required = true)]
@@ -268,6 +287,9 @@ struct RunArgs {
     /// KEY=VALUE, or KEY to pass the host's value (repeatable)
     #[arg(short, long = "env")]
     env: Vec<String>,
+    /// File of KEY=VALUE lines, overridden by -e (repeatable)
+    #[arg(long)]
+    env_file: Vec<PathBuf>,
     /// [HOST_PATH|NAME:]CONTAINER_PATH[:ro] (repeatable)
     #[arg(short, long = "volume")]
     volume: Vec<String>,
@@ -286,6 +308,15 @@ struct RunArgs {
     /// Publish every exposed port on a random host port
     #[arg(short = 'P', long)]
     publish_all: bool,
+    /// All capabilities and devices, writable /sys
+    #[arg(long)]
+    privileged: bool,
+    /// Add a Linux capability, or ALL (repeatable)
+    #[arg(long)]
+    cap_add: Vec<String>,
+    /// Drop a Linux capability, or ALL (repeatable)
+    #[arg(long)]
+    cap_drop: Vec<String>,
     /// Memory limit, e.g. 512m
     #[arg(short, long)]
     memory: Option<String>,
@@ -328,6 +359,9 @@ struct ExecArgs {
     /// KEY=VALUE, or KEY to pass the host's value (repeatable)
     #[arg(short, long = "env")]
     env: Vec<String>,
+    /// File of KEY=VALUE lines, overridden by -e (repeatable)
+    #[arg(long)]
+    env_file: Vec<PathBuf>,
     #[arg(short, long)]
     workdir: Option<String>,
     #[arg(short, long)]
@@ -348,6 +382,23 @@ fn require_terminal(interactive: bool, tty: bool) -> Result<()> {
     Ok(())
 }
 
+/// The entries of the `--env-file`s followed by those of `-e`, which win.
+fn with_env_files(files: &[PathBuf], env: Vec<String>) -> Result<Vec<String>> {
+    let mut all = Vec::new();
+    for file in files {
+        let text =
+            fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+        all.extend(
+            text.lines()
+                .map(str::trim_start)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(String::from),
+        );
+    }
+    all.extend(env);
+    Ok(all)
+}
+
 fn exec_command(args: ExecArgs) -> Result<()> {
     if !args.detach {
         require_terminal(args.interactive, args.tty)?;
@@ -356,7 +407,7 @@ fn exec_command(args: ExecArgs) -> Result<()> {
     let id = store.find(&args.container)?.config.id;
     let options = ExecOptions {
         args: args.args,
-        env: args.env,
+        env: with_env_files(&args.env_file, args.env)?,
         workdir: args.workdir,
         user: args.user,
         tty: args.tty,
@@ -400,7 +451,7 @@ async fn run_command(args: RunArgs) -> Result<()> {
         name: args.name,
         args: args.args,
         entrypoint: args.entrypoint,
-        env: args.env,
+        env: with_env_files(&args.env_file, args.env)?,
         workdir: args.workdir,
         user: args.user,
         volumes: args.volume,
@@ -418,6 +469,9 @@ async fn run_command(args: RunArgs) -> Result<()> {
             cpuset_cpus: args.cpuset_cpus,
             pids_limit: args.pids_limit,
         },
+        privileged: args.privileged,
+        cap_add: args.cap_add,
+        cap_drop: args.cap_drop,
         auto_remove: args.rm,
     };
     let id = runtime::create(&store, options).await?;
@@ -929,6 +983,8 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "run",
         "ps",
         "stop",
+        "restart",
+        "kill",
         "start",
         "rm",
         "logs",
@@ -1063,6 +1119,33 @@ async fn main() -> Result<()> {
             for reference in containers {
                 let id = store.find(&reference)?.config.id;
                 runtime::stop(&store, &id, Duration::from_secs(time))?;
+                println!("{reference}");
+            }
+            Ok(())
+        }
+        Command::Restart {
+            containers,
+            time,
+            root,
+        } => {
+            let store = root.open()?;
+            for reference in containers {
+                let id = store.find(&reference)?.config.id;
+                runtime::stop(&store, &id, Duration::from_secs(time))?;
+                runtime::start_detached(&store, &id, supervisor_command(&store, &id)?)?;
+                println!("{reference}");
+            }
+            Ok(())
+        }
+        Command::Kill {
+            containers,
+            signal,
+            root,
+        } => {
+            let store = root.open()?;
+            for reference in containers {
+                let id = store.find(&reference)?.config.id;
+                runtime::kill(&store, &id, &signal)?;
                 println!("{reference}");
             }
             Ok(())

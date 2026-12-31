@@ -96,6 +96,15 @@ pub struct ContainerConfig {
     pub interactive: bool,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub privileged: bool,
+    #[serde(default)]
+    pub cap_add: Vec<String>,
+    #[serde(default)]
+    pub cap_drop: Vec<String>,
+    /// The image's `STOPSIGNAL`.
+    #[serde(default)]
+    pub stop_signal: Option<String>,
     pub auto_remove: bool,
     pub created: u64,
 }
@@ -322,6 +331,10 @@ mod tests {
             tty: false,
             interactive: false,
             limits: Limits::default(),
+            stop_signal: None,
+            privileged: false,
+            cap_add: Vec::new(),
+            cap_drop: Vec::new(),
             auto_remove: false,
             created,
         }

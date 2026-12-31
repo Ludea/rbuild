@@ -51,7 +51,7 @@ flags, then `RBUILD_REGISTRY_USERNAME`/`RBUILD_REGISTRY_PASSWORD`, then the
 `docker login` config (`credsStore` and `credHelpers` included). Pulling private base images
 uses the same `docker login` config. Registries on `localhost` use http.
 
-### Containers: `run`, `exec`, `ps`, `stop`, `start`, `rm`, `logs`, `volume`
+### Containers: `run`, `exec`, `ps`, `stop`, `restart`, `kill`, `start`, `rm`, `logs`, `volume`
 
 ```sh
 sudo rbuild run ./image                      # foreground; exits with the container's code
@@ -63,7 +63,7 @@ sudo rbuild rm -f web
 ```
 
 `run` takes an OCI layout directory or a registry reference, then an optional command.
-Options: `-d`, `-i`, `-t`, `--name`, `--rm`, `-p`, `-P`, `-e`, `-v [HOST|NAME:]CTR[:ro,nocopy]`, `-w`, `-u`, `--entrypoint`,
+Options: `-d`, `-i`, `-t`, `--privileged`, `--cap-add`, `--cap-drop`, `--env-file`, `--name`, `--rm`, `-p`, `-P`, `-e`, `-v [HOST|NAME:]CTR[:ro,nocopy]`, `-w`, `-u`, `--entrypoint`,
 `--network bridge|host|none`, `--tag`. There is no daemon: each running container has one
 `rbuild` process waiting for it, and state lives in `--root` (default
 `$RBUILD_ROOT` or `/var/lib/rbuild-runtime`).

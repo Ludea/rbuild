@@ -79,6 +79,9 @@ fn container_json(container: &Container) -> Value {
         },
         "HostConfig": {
             "AutoRemove": config.auto_remove,
+            "Privileged": config.privileged,
+            "CapAdd": config.cap_add,
+            "CapDrop": config.cap_drop,
             "NetworkMode": format!("{:?}", config.network).to_lowercase(),
             "Memory": config.limits.memory.unwrap_or(0),
             "MemorySwap": config.limits.memory_swap.unwrap_or(0),

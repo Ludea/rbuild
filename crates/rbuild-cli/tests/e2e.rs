@@ -1207,6 +1207,24 @@ fn privileged_ports_exec_tty_and_limits() {
     assert!(output.status.success());
     assert_eq!(stdout_of(&output), "piped\n");
 
+    // Docker's capabilities: 14 for root, none for another user.
+    let status = "grep -E '^(CapEff|NoNewPrivs)' /proc/self/status | cut -f2";
+    let root_caps = success("run", &["--rm", "e2e:1", "sh", "-c", status]);
+    assert_eq!(root_caps, "00000000a80425fb\n0\n");
+    let none = "0000000000000000\n0\n";
+    let user = success(
+        "run",
+        &["--rm", "-u", "nobody", "e2e:1", "sh", "-c", status],
+    );
+    assert_eq!(user, none);
+    let dropped = success(
+        "run",
+        &["--rm", "--cap-drop", "ALL", "e2e:1", "sh", "-c", status],
+    );
+    assert_eq!(dropped, none);
+    let exec = success("exec", &["-u", "nobody", "web", "sh", "-c", status]);
+    assert_eq!(exec, none);
+
     success("rm", &["-f", "web"]);
     assert_eq!(first_line(&address), None);
     success("rmi", &["e2e:1"]);
