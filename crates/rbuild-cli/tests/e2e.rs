@@ -412,7 +412,7 @@ fn privileged_run_steps() {
     write(&root.join("token"), "s3cret");
     write(
         &ctx.join("Dockerfile"),
-        r#"FROM public.ecr.aws/docker/library/alpine:3.20
+        r#"FROM mirror.gcr.io/library/alpine:3.20
 RUN echo built > /marker
 ENV GREETING=hello
 RUN echo $GREETING > /greeting
@@ -797,7 +797,7 @@ fn privileged_stages_users_and_ownership() {
     write(&ctx.join("hello.txt"), "owned\n");
     write(
         &ctx.join("Dockerfile"),
-        r##"FROM public.ecr.aws/docker/library/alpine:3.20 AS base
+        r##"FROM mirror.gcr.io/library/alpine:3.20 AS base
 ONBUILD RUN echo triggered > /trigger
 RUN echo base > /base
 
@@ -913,7 +913,7 @@ fn privileged_foreign_platform_and_external_copy() {
 
     let root = scratch("foreign");
     let ctx = root.join("ctx");
-    let alpine = "public.ecr.aws/docker/library/alpine:3.20";
+    let alpine = "mirror.gcr.io/library/alpine:3.20";
     write(
         &ctx.join("Dockerfile"),
         format!("FROM --platform=linux/arm64 {alpine}\nCOPY --from={alpine} /etc/alpine-release /host-release\n"),
@@ -964,7 +964,7 @@ fn privileged_container_lifecycle() {
     let ctx = root.join("ctx");
     write(
         &ctx.join("Dockerfile"),
-        r##"FROM public.ecr.aws/docker/library/alpine:3.20
+        r##"FROM mirror.gcr.io/library/alpine:3.20
 ENV GREETING=hello
 WORKDIR /work
 CMD ["sh", "-c", "echo $GREETING from $(pwd); ip -4 addr show eth0 | grep -q 'inet 10.88.' && echo on-the-bridge"]
@@ -1100,7 +1100,7 @@ fn privileged_ports_exec_tty_and_limits() {
     let ctx = root.join("ctx");
     write(
         &ctx.join("Dockerfile"),
-        "FROM public.ecr.aws/docker/library/alpine:3.20\nEXPOSE 80\n",
+        "FROM mirror.gcr.io/library/alpine:3.20\nEXPOSE 80\n",
     );
     expect_success(&rbuild(&ctx, &root, "out", &[]));
     let image = root.join("out").display().to_string();
