@@ -3,6 +3,7 @@
 //! waiting for it; its state is kept in files (see [`Store`]).
 
 mod catalog;
+mod hosts;
 mod image;
 mod inspect;
 mod limits;
@@ -60,6 +61,11 @@ pub struct CreateOptions {
     pub interactive: bool,
     pub limits: LimitOptions,
     pub privileged: bool,
+    /// No seccomp filter.
+    pub unconfined: bool,
+    pub hostname: Option<String>,
+    /// `NAME:IP` entries of `/etc/hosts`.
+    pub extra_hosts: Vec<String>,
     pub cap_add: Vec<String>,
     pub cap_drop: Vec<String>,
     pub auto_remove: bool,
@@ -131,6 +137,12 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
         }
     }
     let limits = options.limits.resolve()?;
+    if let Some(hostname) = &options.hostname {
+        hosts::check_hostname(hostname)?;
+    }
+    for entry in &options.extra_hosts {
+        hosts::parse_extra_host(entry)?;
+    }
     // Fail on a mistyped name before anything is created.
     run::capabilities(&options.cap_add, &options.cap_drop)?;
     let image = image::prepare(store, &options.image, options.tag.as_deref()).await?;
@@ -217,6 +229,9 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
         interactive: options.interactive,
         limits,
         privileged: options.privileged,
+        unconfined: options.unconfined,
+        hostname: options.hostname.clone(),
+        extra_hosts: options.extra_hosts.clone(),
         cap_add: options.cap_add.clone(),
         cap_drop: options.cap_drop.clone(),
         stop_signal: config["StopSignal"].as_str().map(String::from),

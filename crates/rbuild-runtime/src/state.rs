@@ -99,9 +99,17 @@ pub struct ContainerConfig {
     #[serde(default)]
     pub privileged: bool,
     #[serde(default)]
+    pub unconfined: bool,
+    #[serde(default)]
     pub cap_add: Vec<String>,
     #[serde(default)]
     pub cap_drop: Vec<String>,
+    /// `-h`; the container id when unset.
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// `--add-host` entries.
+    #[serde(default)]
+    pub extra_hosts: Vec<String>,
     /// The image's `STOPSIGNAL`.
     #[serde(default)]
     pub stop_signal: Option<String>,
@@ -332,7 +340,10 @@ mod tests {
             interactive: false,
             limits: Limits::default(),
             stop_signal: None,
+            hostname: None,
+            extra_hosts: Vec::new(),
             privileged: false,
+            unconfined: false,
             cap_add: Vec::new(),
             cap_drop: Vec::new(),
             auto_remove: false,

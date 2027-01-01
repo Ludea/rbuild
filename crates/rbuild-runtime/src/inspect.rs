@@ -70,6 +70,7 @@ fn container_json(container: &Container) -> Value {
             "FinishedAt": rfc3339(state.finished),
         },
         "Config": {
+            "Hostname": config.hostname.as_deref().unwrap_or(&config.id),
             "Image": config.image,
             "Env": config.env,
             "User": config.user,

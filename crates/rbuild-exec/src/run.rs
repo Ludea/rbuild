@@ -113,6 +113,10 @@ fn spec_json(run: &RunSpec, terminal: bool, sandbox: Option<&Sandbox>) -> Result
         spec["linux"]["seccomp"] = seccomp::profile(&caps);
     }
 
+    if let Some(sandbox) = sandbox {
+        spec["hostname"] = json!(sandbox.hostname);
+    }
+
     // Added next to the default device rules.
     if let Some(resources) = sandbox.and_then(|s| s.resources.as_object()) {
         for (name, limits) in resources {
@@ -238,6 +242,7 @@ pub struct Sandbox<'a> {
     pub privileged: bool,
     /// `--security-opt seccomp=unconfined`.
     pub unconfined: bool,
+    pub hostname: &'a str,
 }
 
 const ALL_CAPABILITIES: &[&str] = &[

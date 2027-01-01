@@ -22,7 +22,8 @@ use std::{
 use anyhow::{bail, Context, Result};
 
 const BRIDGE: &str = "rbuild0";
-const GATEWAY: &str = "10.88.0.1";
+/// The host's address on the bridge.
+pub const GATEWAY: &str = "10.88.0.1";
 const BRIDGE_ADDRESS: &str = "10.88.0.1/16";
 const SUBNET: &str = "10.88.0.0/16";
 const PREFIX_LEN: &str = "16";

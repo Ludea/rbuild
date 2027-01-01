@@ -40,12 +40,7 @@ pub(crate) fn parse_extra_host(entry: &str) -> Result<(String, String)> {
 }
 
 /// `base` followed by the extra hosts and the container's own address.
-fn hosts_file(
-    base: &str,
-    extra: &[String],
-    own: Option<&str>,
-    hostname: &str,
-) -> Result<String> {
+fn hosts_file(base: &str, extra: &[String], own: Option<&str>, hostname: &str) -> Result<String> {
     let mut text = base.to_owned();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');

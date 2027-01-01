@@ -35,6 +35,7 @@ enum Command {
     /// Build an image from a Dockerfile (the default: `rbuild .` is `rbuild build .`)
     Build(BuildArgs),
     /// Create and start a container from an image
+    #[command(disable_help_flag = true)]
     Run(RunArgs),
     /// List containers (running ones, or all with -a)
     Ps {
@@ -311,6 +312,19 @@ struct RunArgs {
     /// All capabilities and devices, writable /sys
     #[arg(long)]
     privileged: bool,
+    /// Container host name
+    #[arg(short = 'h', long)]
+    hostname: Option<String>,
+    /// NAME:IP added to /etc/hosts; `host-gateway` is the host (repeatable)
+    #[arg(long)]
+    add_host: Vec<String>,
+    /// Print help (`-h` is the host name, as with Docker)
+    #[arg(long, action = clap::ArgAction::Help)]
+    #[allow(dead_code)]
+    help: Option<bool>,
+    /// Only `seccomp=unconfined`
+    #[arg(long, value_parser = ["seccomp=unconfined"])]
+    security_opt: Vec<String>,
     /// Add a Linux capability, or ALL (repeatable)
     #[arg(long)]
     cap_add: Vec<String>,
@@ -470,6 +484,9 @@ async fn run_command(args: RunArgs) -> Result<()> {
             pids_limit: args.pids_limit,
         },
         privileged: args.privileged,
+        unconfined: !args.security_opt.is_empty(),
+        hostname: args.hostname,
+        extra_hosts: args.add_host,
         cap_add: args.cap_add,
         cap_drop: args.cap_drop,
         auto_remove: args.rm,
