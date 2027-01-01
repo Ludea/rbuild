@@ -1225,6 +1225,64 @@ fn privileged_ports_exec_tty_and_limits() {
     let exec = success("exec", &["-u", "nobody", "web", "sh", "-c", status]);
     assert_eq!(exec, none);
 
+    // Seccomp filtering (mode 2) unless asked otherwise.
+    let mode = "grep '^Seccomp:' /proc/self/status | cut -f2";
+    let filtered = success("run", &["--rm", "e2e:1", "sh", "-c", mode]);
+    assert_eq!(filtered, "2\n");
+    for option in ["--privileged", "--security-opt=seccomp=unconfined"] {
+        let open = success("run", &["--rm", option, "e2e:1", "sh", "-c", mode]);
+        assert_eq!(open, "0\n", "{option}");
+    }
+
+    // Host name and /etc/hosts.
+    let script = "hostname; echo $HOSTNAME; cat /etc/hostname; grep -c -e db -e box /etc/hosts";
+    let hosts = success(
+        "run",
+        &[
+            "--rm",
+            "-h",
+            "box",
+            "--add-host",
+            "db:10.1.2.3",
+            "e2e:1",
+            "sh",
+            "-c",
+            script,
+        ],
+    );
+    assert_eq!(hosts, "box\nbox\nbox\n2\n");
+
+    // A user-defined network: names resolve inside it, other networks are cut off.
+    success("network", &["create", "e2enet"]);
+    success(
+        "run",
+        &[
+            "-d",
+            "--name",
+            "srv",
+            "--network",
+            "e2enet",
+            "--network-alias",
+            "db",
+            "e2e:1",
+            "sleep",
+            "60",
+        ],
+    );
+    let ping = "ping -c 1 -W 2 srv >/dev/null && ping -c 1 -W 2 db >/dev/null";
+    success(
+        "run",
+        &["--rm", "--network", "e2enet", "e2e:1", "sh", "-c", ping],
+    );
+    let ip = success("inspect", &["-f", "{{.NetworkSettings.IPAddress}}", "srv"]);
+    let isolated = ctl(
+        "run",
+        &["--rm", "e2e:1", "ping", "-c", "1", "-W", "2", ip.trim()],
+    );
+    assert!(!isolated.status.success());
+    success("rm", &["-f", "srv"]);
+    success("network", &["rm", "e2enet"]);
+
     success("rm", &["-f", "web"]);
     assert_eq!(first_line(&address), None);
     success("rmi", &["e2e:1"]);

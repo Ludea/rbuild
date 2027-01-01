@@ -83,7 +83,10 @@ fn container_json(container: &Container) -> Value {
             "Privileged": config.privileged,
             "CapAdd": config.cap_add,
             "CapDrop": config.cap_drop,
-            "NetworkMode": format!("{:?}", config.network).to_lowercase(),
+            "NetworkMode": config
+                .network_name
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", config.network).to_lowercase()),
             "Memory": config.limits.memory.unwrap_or(0),
             "MemorySwap": config.limits.memory_swap.unwrap_or(0),
             "MemoryReservation": config.limits.memory_reservation.unwrap_or(0),

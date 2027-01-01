@@ -7,6 +7,7 @@ mod hosts;
 mod image;
 mod inspect;
 mod limits;
+mod network;
 mod ports;
 mod state;
 mod supervise;
@@ -64,6 +65,9 @@ pub struct CreateOptions {
     /// No seccomp filter.
     pub unconfined: bool,
     pub hostname: Option<String>,
+    /// A user-defined network, with `network` set to `Bridge`.
+    pub network_name: Option<String>,
+    pub network_aliases: Vec<String>,
     /// `NAME:IP` entries of `/etc/hosts`.
     pub extra_hosts: Vec<String>,
     pub cap_add: Vec<String>,
@@ -137,6 +141,15 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
         }
     }
     let limits = options.limits.resolve()?;
+    match &options.network_name {
+        Some(name) => {
+            store.network_subnet(name)?;
+        }
+        None if !options.network_aliases.is_empty() => {
+            bail!("--network-alias needs a user-defined network")
+        }
+        None => {}
+    }
     if let Some(hostname) = &options.hostname {
         hosts::check_hostname(hostname)?;
     }
@@ -231,6 +244,8 @@ pub async fn create(store: &Store, options: CreateOptions) -> Result<String> {
         privileged: options.privileged,
         unconfined: options.unconfined,
         hostname: options.hostname.clone(),
+        network_name: options.network_name.clone(),
+        network_aliases: options.network_aliases.clone(),
         extra_hosts: options.extra_hosts.clone(),
         cap_add: options.cap_add.clone(),
         cap_drop: options.cap_drop.clone(),

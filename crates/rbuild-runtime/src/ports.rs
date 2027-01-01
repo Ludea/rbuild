@@ -199,6 +199,7 @@ pub(crate) fn forward(
     id: &str,
     listeners: Vec<(PortBinding, Listener)>,
     address: &str,
+    bridge: &str,
 ) -> Result<Published> {
     let ip: Ipv4Addr = address.parse().context("invalid container address")?;
     net::unpublish(id);
@@ -211,6 +212,7 @@ pub(crate) fn forward(
             ip,
             port.container_port,
             port.protocol.name(),
+            bridge,
         )?;
         let target = SocketAddr::from((ip, port.container_port));
         match listener {

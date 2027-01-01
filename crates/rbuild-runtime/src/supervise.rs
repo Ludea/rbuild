@@ -1,12 +1,15 @@
 //! Run a container to completion in the current process: mount its filesystem,
 //! connect its network, start it, wait, record the result and clean up.
 
-use std::fs;
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+};
 
 use anyhow::{bail, Result};
 use rbuild_build::resolve_user;
 use rbuild_exec::{
-    net::{self, BridgeNet},
+    net::{self, BridgeNet, Subnet},
     overlay::{self, Overlay},
     run::{capabilities, forward_signals, send_signal, start_in_bundle, Io, Sandbox},
     step::{MountSpec, NetworkMode, RunSpec},
@@ -14,7 +17,9 @@ use rbuild_exec::{
 };
 
 use crate::{
-    hosts, ports,
+    hosts,
+    network::{self, DNS_ADDRESS},
+    ports,
     state::{now, start_time, ContainerConfig, Network, RunState, Status, Store},
     volume::resolve_in_root,
 };
@@ -68,11 +73,18 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
     let mut overlay = Overlay::mount(&lower, &upper, &work, &merged)?;
     fs::create_dir_all(resolve_in_root(&merged, &config.cwd)?)?;
 
+    let subnet = match &config.network_name {
+        Some(name) => store.network_subnet(name)?,
+        None => Subnet::DEFAULT,
+    };
     // `bridge` owns the network namespace until the container has exited.
     let (network, bridge) = match config.network {
         Network::Bridge if net::available() => {
-            let bridge = BridgeNet::setup()?;
+            let bridge = BridgeNet::setup_on(subnet)?;
             (NetworkMode::Netns(bridge.netns_path()), Some(bridge))
+        }
+        Network::Bridge if config.network_name.is_some() => {
+            bail!("user-defined networks need ip, and iptables or nft")
         }
         Network::Bridge => {
             eprintln!("warning: bridge networking is unavailable, using the host network");
@@ -94,10 +106,30 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
             Vec::new()
         }
     };
-    let resolv_conf = match bridge {
+    let mut resolv_conf = match bridge {
         Some(_) => Some(net::container_resolv_conf(&dir)?),
         None => None,
     };
+    // On a user-defined network, names are resolved by the embedded server. It is
+    // bound now and started once libcontainer has forked.
+    let mut dns = None;
+    if let (Some(bridge), Some(_), Some(upstream)) =
+        (&bridge, &config.network_name, resolv_conf.clone())
+    {
+        let upstream: Vec<IpAddr> = net::nameservers(&fs::read_to_string(&upstream)?)
+            .into_iter()
+            .filter_map(|server| server.parse().ok())
+            .collect();
+        let address = SocketAddr::from((DNS_ADDRESS, 53));
+        let socket = net::udp_socket_in(&bridge.netns_path(), address)?;
+        dns = Some((socket, upstream));
+        let path = dir.join("resolv.conf-embedded");
+        fs::write(
+            &path,
+            format!("nameserver {DNS_ADDRESS}\noptions ndots:0\n"),
+        )?;
+        resolv_conf = Some(path);
+    }
 
     let user = match config.user.as_str() {
         "" => None,
@@ -169,7 +201,7 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
     state.ports = listeners.iter().map(|(port, _)| *port).collect();
     let _published = match &bridge {
         Some(bridge) if !listeners.is_empty() => {
-            match ports::forward(&config.id, listeners, bridge.address()) {
+            match ports::forward(&config.id, listeners, bridge.address(), &subnet.bridge()) {
                 Ok(published) => Some(published),
                 Err(e) => {
                     send_signal(running.pid(), true)?;
@@ -180,6 +212,10 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
         }
         _ => None,
     };
+
+    if let (Some((socket, upstream)), Some(name)) = (dns, &config.network_name) {
+        network::serve(socket, store.root().to_owned(), name.clone(), upstream);
+    }
 
     let session = running
         .take_terminal()

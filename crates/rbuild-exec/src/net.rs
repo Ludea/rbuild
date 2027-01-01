@@ -9,24 +9,52 @@
 use std::{
     env, fs,
     io::Write,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicU32, Ordering},
         Once,
     },
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use nix::libc;
 
 const BRIDGE: &str = "rbuild0";
-/// The host's address on the bridge.
+/// The host's address on the default bridge.
 pub const GATEWAY: &str = "10.88.0.1";
-const BRIDGE_ADDRESS: &str = "10.88.0.1/16";
-const SUBNET: &str = "10.88.0.0/16";
 const PREFIX_LEN: &str = "16";
+const ISOLATION_1: &str = "RBUILD-ISOLATION-1";
+const ISOLATION_2: &str = "RBUILD-ISOLATION-2";
+
+/// A bridge and its `10.<n>.0.0/16` subnet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subnet(pub u8);
+
+impl Subnet {
+    /// That of the default network.
+    pub const DEFAULT: Self = Self(88);
+
+    pub fn bridge(self) -> String {
+        if self == Self::DEFAULT {
+            BRIDGE.to_owned()
+        } else {
+            format!("rbuild{}", self.0)
+        }
+    }
+
+    pub fn gateway(self) -> String {
+        format!("10.{}.0.1", self.0)
+    }
+
+    pub fn cidr(self) -> String {
+        format!("10.{}.0.0/16", self.0)
+    }
+}
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 static CLEANUP: Once = Once::new();
@@ -93,24 +121,33 @@ fn run(program: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// `10.88.x.y` for a seed; never the network, gateway or broadcast address.
-fn host_address(seed: u64) -> String {
+/// `10.n.x.y` for a seed; never the network, gateway or broadcast address.
+fn host_address(subnet: Subnet, seed: u64) -> String {
     let host = 2 + (seed % 65_533) as u32;
-    format!("10.88.{}.{}", host / 256, host % 256)
+    format!("10.{}.{}.{}", subnet.0, host / 256, host % 256)
 }
 
-fn ensure_bridge(ip: &Path) -> Result<()> {
-    if run(ip, &["link", "show", BRIDGE]).is_err() {
-        let created = run(ip, &["link", "add", BRIDGE, "type", "bridge"]);
+fn ensure_bridge(ip: &Path, subnet: Subnet) -> Result<()> {
+    let bridge = subnet.bridge();
+    if run(ip, &["link", "show", &bridge]).is_err() {
+        let created = run(ip, &["link", "add", &bridge, "type", "bridge"]);
         // Another build may have created it in the meantime.
-        if created.is_err() && run(ip, &["link", "show", BRIDGE]).is_err() {
+        if created.is_err() && run(ip, &["link", "show", &bridge]).is_err() {
             return created.map(|_| ());
         }
     }
     // Already present when the bridge existed: not an error.
-    let _ = run(ip, &["addr", "add", BRIDGE_ADDRESS, "dev", BRIDGE]);
-    run(ip, &["link", "set", BRIDGE, "up"])?;
+    let address = format!("{}/{PREFIX_LEN}", subnet.gateway());
+    let _ = run(ip, &["addr", "add", &address, "dev", &bridge]);
+    run(ip, &["link", "set", &bridge, "up"])?;
     Ok(())
+}
+
+/// Delete the bridge of a removed network. Already gone is not an error.
+pub fn delete_bridge(subnet: Subnet) {
+    if let Some(ip) = tool("ip") {
+        let _ = run(&ip, &["link", "del", &subnet.bridge()]);
+    }
 }
 
 fn ensure_iptables_rule(
@@ -138,31 +175,54 @@ fn ensure_iptables_rule(
     run(iptables, &add).map(|_| ())
 }
 
-fn nft_script() -> String {
+fn nft_script(subnet: Subnet) -> String {
+    let (bridge, cidr) = (subnet.bridge(), subnet.cidr());
+    let table = if subnet == Subnet::DEFAULT {
+        "rbuild".to_owned()
+    } else {
+        format!("rbuild_n{}", subnet.0)
+    };
     format!(
-        "table ip rbuild\n\
-         delete table ip rbuild\n\
-         table ip rbuild {{\n\
+        "table ip {table}\n\
+         delete table ip {table}\n\
+         table ip {table} {{\n\
          \x20 chain postrouting {{\n\
          \x20   type nat hook postrouting priority 100; policy accept;\n\
-         \x20   ip saddr {SUBNET} oifname != \"{BRIDGE}\" masquerade\n\
+         \x20   ip saddr {cidr} oifname != \"{bridge}\" masquerade\n\
          \x20 }}\n\
          \x20 chain forward {{\n\
          \x20   type filter hook forward priority -1; policy accept;\n\
-         \x20   iifname \"{BRIDGE}\" accept\n\
-         \x20   oifname \"{BRIDGE}\" ct state established,related accept\n\
+         \x20   iifname \"{bridge}\" oifname \"rbuild*\" oifname != \"{bridge}\" drop\n\
+         \x20   iifname \"{bridge}\" accept\n\
+         \x20   oifname \"{bridge}\" ct state established,related accept\n\
          \x20 }}\n\
          }}\n"
     )
 }
 
-fn ensure_nat() -> Result<()> {
+/// Like Docker: the containers of one bridge cannot reach those of another.
+fn isolate(iptables: &Path, bridge: &str) -> Result<()> {
+    for chain in [ISOLATION_1, ISOLATION_2] {
+        // Fails when the chain exists.
+        let _ = run(iptables, &["-w", "-N", chain]);
+    }
+    let leaving = ["-i", bridge, "!", "-o", bridge, "-j", ISOLATION_2];
+    ensure_iptables_rule(iptables, None, ISOLATION_1, &leaving, false)?;
+    let entering = ["-o", bridge, "-j", "DROP"];
+    ensure_iptables_rule(iptables, None, ISOLATION_2, &entering, false)?;
+    // First in FORWARD, before the rules that accept.
+    let _ = run(iptables, &["-w", "-D", "FORWARD", "-j", ISOLATION_1]);
+    run(iptables, &["-w", "-I", "FORWARD", "-j", ISOLATION_1]).map(|_| ())
+}
+
+fn ensure_nat(subnet: Subnet) -> Result<()> {
+    let (bridge, cidr) = (subnet.bridge(), subnet.cidr());
     if let Some(iptables) = tool("iptables") {
         ensure_iptables_rule(
             &iptables,
             Some("nat"),
             "POSTROUTING",
-            &["-s", SUBNET, "!", "-o", BRIDGE, "-j", "MASQUERADE"],
+            &["-s", &cidr, "!", "-o", &bridge, "-j", "MASQUERADE"],
             false,
         )?;
         // Inserted first: Docker leaves the FORWARD policy at DROP.
@@ -170,7 +230,7 @@ fn ensure_nat() -> Result<()> {
             &iptables,
             None,
             "FORWARD",
-            &["-i", BRIDGE, "-j", "ACCEPT"],
+            &["-i", &bridge, "-j", "ACCEPT"],
             true,
         )?;
         ensure_iptables_rule(
@@ -179,7 +239,7 @@ fn ensure_nat() -> Result<()> {
             "FORWARD",
             &[
                 "-o",
-                BRIDGE,
+                &bridge,
                 "-m",
                 "conntrack",
                 "--ctstate",
@@ -189,11 +249,11 @@ fn ensure_nat() -> Result<()> {
             ],
             true,
         )?;
-        return Ok(());
+        return isolate(&iptables, &bridge);
     }
 
     let nft = tool("nft").context("neither iptables nor nft was found")?;
-    nft_apply(&nft, &nft_script())
+    nft_apply(&nft, &nft_script(subnet))
 }
 
 fn nft_apply(nft: &Path, script: &str) -> Result<()> {
@@ -263,6 +323,7 @@ pub fn publish(
     address: Ipv4Addr,
     port: u16,
     protocol: &str,
+    bridge: &str,
 ) -> Result<()> {
     if host_ip.is_loopback() {
         return Ok(());
@@ -283,7 +344,7 @@ pub fn publish(
             "table ip {table} {{\n\
              chain prerouting {{\n\
              type nat hook prerouting priority -100; policy accept;\n\
-             iifname != \"{BRIDGE}\" {daddr}fib daddr type local \
+             iifname != \"{bridge}\" {daddr}fib daddr type local \
              {protocol} dport {host_port} dnat to {destination}\n\
              }}\n}}\n"
         );
@@ -298,7 +359,7 @@ pub fn publish(
     });
 
     let comment = format!("rbuild:{id}");
-    let mut dnat = vec!["!", "-i", BRIDGE, "-p", protocol];
+    let mut dnat = vec!["!", "-i", bridge, "-p", protocol];
     if !host_ip.is_unspecified() {
         dnat.extend(["-d", &host_ip_text]);
     }
@@ -309,7 +370,7 @@ pub fn publish(
     ensure_iptables_rule(&iptables, Some("nat"), "PREROUTING", &dnat, false)?;
 
     let address = address.to_string();
-    let mut accept = vec!["-o", BRIDGE, "-d", &address, "-p", protocol];
+    let mut accept = vec!["-o", bridge, "-d", &address, "-p", protocol];
     accept.extend(["-m", protocol, "--dport", &port]);
     accept.extend(["-m", "comment", "--comment", &comment]);
     accept.extend(["-j", "ACCEPT"]);
@@ -339,12 +400,18 @@ pub struct BridgeNet {
 }
 
 impl BridgeNet {
+    /// On the default network.
     pub fn setup() -> Result<Self> {
+        Self::setup_on(Subnet::DEFAULT)
+    }
+
+    pub fn setup_on(subnet: Subnet) -> Result<Self> {
+        let (bridge, gateway) = (subnet.bridge(), subnet.gateway());
         let ip = tool("ip").context("`ip` (iproute2) was not found")?;
         CLEANUP.call_once(|| remove_stale(&ip));
-        ensure_bridge(&ip).context("cannot set up the bridge")?;
+        ensure_bridge(&ip, subnet).context("cannot set up the bridge")?;
         fs::write("/proc/sys/net/ipv4/ip_forward", "1").context("cannot enable IPv4 forwarding")?;
-        ensure_nat().context("cannot set up NAT")?;
+        ensure_nat(subnet).context("cannot set up NAT")?;
 
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -355,7 +422,7 @@ impl BridgeNet {
             u64::from(pid).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos ^ (u64::from(n) << 17);
 
         let id = format!("{pid:x}{n:x}");
-        let ip_address = host_address(seed);
+        let ip_address = host_address(subnet, seed);
         let net = Self {
             name: format!("rbuild-{pid}-{n}"),
             host_if: format!("vb{id}"),
@@ -381,7 +448,7 @@ impl BridgeNet {
             ],
         )?;
         run(&ip, &["link", "set", &peer_if, "netns", &net.name])?;
-        run(&ip, &["link", "set", &net.host_if, "master", BRIDGE])?;
+        run(&ip, &["link", "set", &net.host_if, "master", &bridge])?;
         run(&ip, &["link", "set", &net.host_if, "up"])?;
         run(&ip, &["-n", &net.name, "link", "set", "lo", "up"])?;
         run(
@@ -395,7 +462,7 @@ impl BridgeNet {
         run(&ip, &["-n", &net.name, "link", "set", "eth0", "up"])?;
         run(
             &ip,
-            &["-n", &net.name, "route", "add", "default", "via", GATEWAY],
+            &["-n", &net.name, "route", "add", "default", "via", &gateway],
         )?;
         Ok(net)
     }
@@ -425,13 +492,30 @@ impl Drop for BridgeNet {
     }
 }
 
-fn nameservers(resolv_conf: &str) -> Vec<&str> {
+pub fn nameservers(resolv_conf: &str) -> Vec<&str> {
     resolv_conf
         .lines()
         .filter_map(|line| line.trim().strip_prefix("nameserver"))
         .map(str::trim)
         .filter(|ns| !ns.is_empty())
         .collect()
+}
+
+/// A UDP socket bound to `address` inside the network namespace at `netns`.
+pub fn udp_socket_in(netns: &Path, address: SocketAddr) -> Result<UdpSocket> {
+    let namespace = fs::File::open(netns)?;
+    thread::scope(|scope| {
+        let bound = scope.spawn(move || {
+            // SAFETY: setns only moves this thread, which ends right after.
+            if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                bail!("cannot enter the network namespace");
+            }
+            UdpSocket::bind(address).with_context(|| format!("cannot bind {address}"))
+        });
+        bound
+            .join()
+            .map_err(|_| anyhow!("the binding thread failed"))?
+    })
 }
 
 fn is_loopback(nameserver: &str) -> bool {
@@ -480,7 +564,7 @@ mod tests {
             u64::MAX,
             123_456_789,
         ] {
-            let address = host_address(seed);
+            let address = host_address(Subnet::DEFAULT, seed);
             let octets: Vec<u32> = address.split('.').map(|o| o.parse().unwrap()).collect();
             assert_eq!(octets.len(), 4);
             assert_eq!((octets[0], octets[1]), (10, 88));
@@ -500,9 +584,9 @@ mod tests {
 
     #[test]
     fn nft_script_covers_nat_and_forwarding() {
-        let script = nft_script();
+        let script = nft_script(Subnet::DEFAULT);
         assert!(script.contains("masquerade"));
-        assert!(script.contains(SUBNET));
+        assert!(script.contains("10.88.0.0/16"));
         assert!(script.contains("hook forward"));
         assert!(script.contains(&format!("iifname \"{BRIDGE}\" accept")));
         assert!(script.starts_with("table ip rbuild\ndelete table ip rbuild\n"));

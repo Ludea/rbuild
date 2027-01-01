@@ -108,6 +108,13 @@ enum Command {
         #[command(flatten)]
         root: RootArg,
     },
+    /// Manage networks
+    Network {
+        #[command(subcommand)]
+        action: NetworkCommand,
+        #[command(flatten)]
+        root: RootArg,
+    },
     /// List local images
     Images {
         /// Print only the image ids
@@ -212,6 +219,19 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum NetworkCommand {
+    /// Create a network, where containers find each other by name
+    Create { name: String },
+    /// List networks
+    Ls,
+    /// Remove unused networks
+    Rm {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum VolumeCommand {
     /// Create a volume
     Create { name: String },
@@ -302,9 +322,12 @@ struct RunArgs {
     user: Option<String>,
     #[arg(long)]
     entrypoint: Option<String>,
-    /// bridge (private network with NAT), host or none
-    #[arg(long, default_value = "bridge", value_parser = parse_run_network)]
-    network: Network,
+    /// bridge (private network with NAT), host, none or a network's name
+    #[arg(long, default_value = "bridge")]
+    network: String,
+    /// Another name on a user-defined network (repeatable)
+    #[arg(long)]
+    network_alias: Vec<String>,
     /// [[IP:][HOST_PORT]:]CONTAINER_PORT[/tcp|udp] (repeatable)
     #[arg(short, long)]
     publish: Vec<String>,
@@ -434,14 +457,13 @@ fn exec_command(args: ExecArgs) -> Result<()> {
     std::process::exit(code)
 }
 
-fn parse_run_network(s: &str) -> Result<Network, String> {
-    match s {
-        "bridge" => Ok(Network::Bridge),
-        "host" => Ok(Network::Host),
-        "none" => Ok(Network::None),
-        other => Err(format!(
-            "unknown network {other:?}: use bridge, host or none"
-        )),
+/// `--network`: a built-in mode, or the name of a user-defined network.
+fn parse_run_network(network: &str) -> (Network, Option<String>) {
+    match network {
+        "bridge" | "default" => (Network::Bridge, None),
+        "host" => (Network::Host, None),
+        "none" => (Network::None, None),
+        name => (Network::Bridge, Some(name.to_owned())),
     }
 }
 
@@ -461,6 +483,7 @@ async fn run_command(args: RunArgs) -> Result<()> {
         require_terminal(args.interactive, args.tty)?;
     }
     let store = args.root.open()?;
+    let (network, network_name) = parse_run_network(&args.network);
     let options = CreateOptions {
         image: args.image,
         tag: args.tag,
@@ -471,7 +494,7 @@ async fn run_command(args: RunArgs) -> Result<()> {
         workdir: args.workdir,
         user: args.user,
         volumes: args.volume,
-        network: args.network,
+        network,
         publish: args.publish,
         publish_all: args.publish_all,
         tty: args.tty,
@@ -489,6 +512,8 @@ async fn run_command(args: RunArgs) -> Result<()> {
         unconfined: !args.security_opt.is_empty(),
         hostname: args.hostname,
         extra_hosts: args.add_host,
+        network_name,
+        network_aliases: args.network_alias,
         cap_add: args.cap_add,
         cap_drop: args.cap_drop,
         auto_remove: args.rm,
@@ -1008,6 +1033,7 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "rm",
         "logs",
         "volume",
+        "network",
         "port",
         "exec",
         "images",
@@ -1090,6 +1116,28 @@ async fn main() -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
             let text = runtime::render_inspect(&objects, format.as_deref())?;
             println!("{text}");
+            Ok(())
+        }
+        Command::Network { action, root } => {
+            let store = root.open()?;
+            match action {
+                NetworkCommand::Create { name } => {
+                    store.create_network(&name)?;
+                    println!("{name}");
+                }
+                NetworkCommand::Ls => {
+                    println!("{:<24}  SUBNET", "NAME");
+                    for (name, subnet) in store.networks()? {
+                        println!("{name:<24}  {}", subnet.cidr());
+                    }
+                }
+                NetworkCommand::Rm { names } => {
+                    for name in names {
+                        store.remove_network(&name)?;
+                        println!("{name}");
+                    }
+                }
+            }
             Ok(())
         }
         Command::Images { quiet, root } => {

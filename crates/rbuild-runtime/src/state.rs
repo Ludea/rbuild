@@ -104,6 +104,11 @@ pub struct ContainerConfig {
     pub cap_add: Vec<String>,
     #[serde(default)]
     pub cap_drop: Vec<String>,
+    /// The user-defined network, when `network` is `Bridge`.
+    #[serde(default)]
+    pub network_name: Option<String>,
+    #[serde(default)]
+    pub network_aliases: Vec<String>,
     /// `-h`; the container id when unset.
     #[serde(default)]
     pub hostname: Option<String>,
@@ -205,6 +210,7 @@ impl Store {
             "volumes",
             "tags",
             "layouts",
+            "networks",
         ] {
             fs::create_dir_all(root.join(dir)).with_context(|| {
                 format!("cannot create {} (are you root?)", root.join(dir).display())
@@ -341,6 +347,8 @@ mod tests {
             limits: Limits::default(),
             stop_signal: None,
             hostname: None,
+            network_name: None,
+            network_aliases: Vec::new(),
             extra_hosts: Vec::new(),
             privileged: false,
             unconfined: false,
