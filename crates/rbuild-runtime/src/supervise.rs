@@ -14,7 +14,7 @@ use rbuild_exec::{
 };
 
 use crate::{
-    ports,
+    hosts, ports,
     state::{now, start_time, ContainerConfig, Network, RunState, Status, Store},
     volume::resolve_in_root,
 };
@@ -103,7 +103,20 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
         "" => None,
         user => Some(resolve_user(&merged, user)?),
     };
-    let mounts = config
+    let host_network = matches!(network, NetworkMode::Host);
+    // Like Docker: the host's name on its network, else the container id.
+    let hostname = match &config.hostname {
+        Some(hostname) => hostname.clone(),
+        None if host_network => fs::read_to_string("/proc/sys/kernel/hostname")?
+            .trim()
+            .to_owned(),
+        None => config.id.clone(),
+    };
+    let mut env = config.env.clone();
+    if !env.iter().any(|e| e.starts_with("HOSTNAME=")) {
+        env.push(format!("HOSTNAME={hostname}"));
+    }
+    let mut mounts: Vec<MountSpec> = config
         .volumes
         .iter()
         .map(|v| MountSpec {
@@ -116,9 +129,16 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
             ],
         })
         .collect();
+    let address = bridge.as_ref().map(|b| b.address());
+    for mount in hosts::mounts(&dir, host_network, &hostname, address, &config.extra_hosts)? {
+        // A `-v` on the same file wins.
+        if !config.volumes.iter().any(|v| v.target == mount.target) {
+            mounts.push(mount);
+        }
+    }
     let spec = RunSpec {
         args: config.args.clone(),
-        env: config.env.clone(),
+        env,
         cwd: config.cwd.clone(),
         user,
         mounts,
@@ -140,6 +160,8 @@ fn run_container(store: &Store, config: &ContainerConfig, state: &mut RunState) 
         resources: &resources,
         capabilities: &capabilities,
         privileged: config.privileged,
+        unconfined: config.unconfined,
+        hostname: &hostname,
     };
     let mut running = start_in_bundle(&bundle, &runtime, &config.id, &spec, io, Some(&sandbox))?;
 
