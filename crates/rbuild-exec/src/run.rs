@@ -22,6 +22,7 @@ use nix::{
 use serde_json::{json, Value};
 
 use crate::{
+    seccomp,
     step::{NetworkMode, RunSpec},
     tty,
 };
@@ -105,6 +106,11 @@ fn spec_json(run: &RunSpec, terminal: bool, sandbox: Option<&Sandbox>) -> Result
     if let Some(process) = spec["process"].as_object_mut() {
         // Inherited from rbuild, as from the Docker daemon.
         process.remove("rlimits");
+    }
+
+    let unconfined = sandbox.is_some_and(|s| s.unconfined);
+    if !(run.insecure || privileged || unconfined) {
+        spec["linux"]["seccomp"] = seccomp::profile(&caps);
     }
 
     // Added next to the default device rules.
@@ -230,6 +236,8 @@ pub struct Sandbox<'a> {
     /// See [`capabilities`].
     pub capabilities: &'a [String],
     pub privileged: bool,
+    /// `--security-opt seccomp=unconfined`.
+    pub unconfined: bool,
 }
 
 const ALL_CAPABILITIES: &[&str] = &[
