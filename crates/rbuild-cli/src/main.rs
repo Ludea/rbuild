@@ -31,6 +31,8 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// Parsed once per process: the size of the variants does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Build an image from a Dockerfile (the default: `rbuild .` is `rbuild build .`)
     Build(BuildArgs),
