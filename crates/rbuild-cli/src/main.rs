@@ -69,6 +69,20 @@ enum Command {
         #[command(flatten)]
         root: RootArg,
     },
+    /// Wait for containers to stop, then print their exit codes
+    Wait {
+        #[arg(required = true)]
+        containers: Vec<String>,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Rename a container
+    Rename {
+        container: String,
+        name: String,
+        #[command(flatten)]
+        root: RootArg,
+    },
     /// Send a signal to running containers
     Kill {
         #[arg(required = true)]
@@ -1117,6 +1131,8 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "stop",
         "restart",
         "kill",
+        "wait",
+        "rename",
         "start",
         "rm",
         "logs",
@@ -1333,6 +1349,23 @@ async fn main() -> Result<()> {
                 println!("{reference}");
             }
             Ok(())
+        }
+        Command::Wait { containers, root } => {
+            let store = root.open()?;
+            for reference in containers {
+                let id = store.find(&reference)?.config.id;
+                println!("{}", runtime::wait(&store, &id)?);
+            }
+            Ok(())
+        }
+        Command::Rename {
+            container,
+            name,
+            root,
+        } => {
+            let store = root.open()?;
+            let id = store.find(&container)?.config.id;
+            store.rename(&id, &name)
         }
         Command::Kill {
             containers,

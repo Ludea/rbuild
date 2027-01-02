@@ -388,6 +388,18 @@ pub fn kill(store: &Store, id: &str, signal: &str) -> Result<()> {
     Ok(())
 }
 
+/// Wait until a container is no longer running. Returns its exit code, 0 when it
+/// never ran.
+pub fn wait(store: &Store, id: &str) -> Result<i32> {
+    loop {
+        let state = store.load(id)?.state;
+        if state.status != Status::Running {
+            return Ok(state.exit_code.unwrap_or(0));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// A command for [`exec`].
 pub struct ExecOptions {
     pub args: Vec<String>,

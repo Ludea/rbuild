@@ -1291,6 +1291,17 @@ fn privileged_ports_exec_tty_and_limits() {
     success("inspect", &["web"]);
     assert!(!success("network", &["ls"]).contains("unused"));
 
+    // wait gives the exit code; rename frees the old name.
+    success(
+        "run",
+        &["-d", "--name", "job", "e2e:1", "sh", "-c", "exit 3"],
+    );
+    assert_eq!(success("wait", &["job"]), "3\n");
+    success("rename", &["job", "finished"]);
+    assert!(!ctl("inspect", &["job"]).status.success());
+    assert!(!ctl("rename", &["finished", "web"]).status.success());
+    success("rm", &["finished"]);
+
     success("rm", &["-f", "web"]);
     assert_eq!(first_line(&address), None);
     success("rmi", &["e2e:1"]);

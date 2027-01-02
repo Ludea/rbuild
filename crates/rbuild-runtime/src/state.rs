@@ -253,6 +253,20 @@ impl Store {
     }
 
     /// Load a container. A "running" one whose supervisor is gone is reported as exited.
+    /// Give a container another name, which no other one may have.
+    pub fn rename(&self, id: &str, name: &str) -> Result<()> {
+        if !crate::valid_name(name) {
+            bail!("invalid container name {name:?}");
+        }
+        let all = self.list()?;
+        if all.iter().any(|c| c.config.name == name) {
+            bail!("the name {name:?} is already in use");
+        }
+        let mut config = self.load(id)?.config;
+        config.name = name.to_owned();
+        write_json(&self.container_dir(id).join("config.json"), &config)
+    }
+
     pub fn load(&self, id: &str) -> Result<Container> {
         let dir = self.container_dir(id);
         let config: ContainerConfig = read_json(&dir.join("config.json"))?;
