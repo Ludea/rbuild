@@ -1283,6 +1283,14 @@ fn privileged_ports_exec_tty_and_limits() {
     success("rm", &["-f", "srv"]);
     success("network", &["rm", "e2enet"]);
 
+    // Prune removes what is stopped or unused, and nothing that runs.
+    success("run", &["--name", "done", "e2e:1", "true"]);
+    success("network", &["create", "unused"]);
+    success("system", &["prune", "-f"]);
+    assert!(!ctl("inspect", &["done"]).status.success());
+    success("inspect", &["web"]);
+    assert!(!success("network", &["ls"]).contains("unused"));
+
     success("rm", &["-f", "web"]);
     assert_eq!(first_line(&address), None);
     success("rmi", &["e2e:1"]);

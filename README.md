@@ -57,6 +57,9 @@ uses the same `docker login` config. Registries on `localhost` use http.
 `rbuild network create|ls|rm` manages networks: their containers resolve each other
 by name or `--network-alias`, and cannot reach those of other networks.
 
+`rbuild container|image|volume|network|system prune` delete what is stopped or
+unused, after a confirmation (`-f` skips it). The build cache has `cache prune`.
+
 ### Containers: `run`, `exec`, `ps`, `stop`, `restart`, `kill`, `start`, `rm`, `logs`, `volume`
 
 ```sh

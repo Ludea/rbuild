@@ -9,6 +9,7 @@ mod inspect;
 mod limits;
 mod network;
 mod ports;
+mod prune;
 mod state;
 mod supervise;
 mod volume;

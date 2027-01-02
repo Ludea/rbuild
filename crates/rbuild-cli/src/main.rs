@@ -108,6 +108,27 @@ enum Command {
         #[command(flatten)]
         root: RootArg,
     },
+    /// Manage containers
+    Container {
+        #[command(subcommand)]
+        action: ContainerCommand,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Manage images
+    Image {
+        #[command(subcommand)]
+        action: ImageCommand,
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Manage the whole store
+    System {
+        #[command(subcommand)]
+        action: SystemCommand,
+        #[command(flatten)]
+        root: RootArg,
+    },
     /// Manage networks
     Network {
         #[command(subcommand)]
@@ -219,6 +240,43 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum ContainerCommand {
+    /// Remove stopped containers
+    Prune {
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCommand {
+    /// Remove images without a name
+    Prune {
+        /// Every image that no container uses
+        #[arg(short, long)]
+        all: bool,
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SystemCommand {
+    /// Remove stopped containers, unused networks and images without a name
+    Prune {
+        /// Every image that no container uses
+        #[arg(short, long)]
+        all: bool,
+        /// Unused anonymous volumes too
+        #[arg(long)]
+        volumes: bool,
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum NetworkCommand {
     /// Create a network, where containers find each other by name
     Create { name: String },
@@ -228,6 +286,11 @@ enum NetworkCommand {
     Rm {
         #[arg(required = true)]
         names: Vec<String>,
+    },
+    /// Remove every network without containers
+    Prune {
+        #[arg(short, long)]
+        force: bool,
     },
 }
 
@@ -241,6 +304,14 @@ enum VolumeCommand {
     Rm {
         #[arg(required = true)]
         names: Vec<String>,
+    },
+    /// Remove unused anonymous volumes
+    Prune {
+        /// Named volumes too
+        #[arg(short, long)]
+        all: bool,
+        #[arg(short, long)]
+        force: bool,
     },
 }
 
@@ -609,6 +680,23 @@ fn print_images(images: &[ImageInfo], quiet: bool) {
                 size_text(image.size)
             );
         }
+    }
+}
+
+/// Docker's confirmation before a prune: only `y` goes ahead.
+fn confirm(force: bool, what: &str) -> Result<bool> {
+    if force {
+        return Ok(true);
+    }
+    eprint!("WARNING! This will remove {what}.\nAre you sure you want to continue? [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("y"))
+}
+
+fn print_removed(removed: &[String]) {
+    for item in removed {
+        println!("{item}");
     }
 }
 
@@ -1034,6 +1122,9 @@ fn with_default_command(mut args: Vec<OsString>) -> Vec<OsString> {
         "logs",
         "volume",
         "network",
+        "container",
+        "image",
+        "system",
         "port",
         "exec",
         "images",
@@ -1118,6 +1209,40 @@ async fn main() -> Result<()> {
             println!("{text}");
             Ok(())
         }
+        Command::Container { action, root } => {
+            let ContainerCommand::Prune { force } = action;
+            let store = root.open()?;
+            if confirm(force, "all stopped containers")? {
+                print_removed(&store.prune_containers()?);
+            }
+            Ok(())
+        }
+        Command::Image { action, root } => {
+            let ImageCommand::Prune { all, force } = action;
+            let store = root.open()?;
+            if confirm(force, "unused images")? {
+                print_removed(&store.prune_images(all)?);
+            }
+            Ok(())
+        }
+        Command::System { action, root } => {
+            let SystemCommand::Prune {
+                all,
+                volumes,
+                force,
+            } = action;
+            let store = root.open()?;
+            if confirm(force, "stopped containers, unused networks and images")? {
+                // Containers first: they are what keeps the rest in use.
+                print_removed(&store.prune_containers()?);
+                print_removed(&store.prune_networks()?);
+                if volumes {
+                    print_removed(&store.prune_volumes(false)?);
+                }
+                print_removed(&store.prune_images(all)?);
+            }
+            Ok(())
+        }
         Command::Network { action, root } => {
             let store = root.open()?;
             match action {
@@ -1129,6 +1254,11 @@ async fn main() -> Result<()> {
                     println!("{:<24}  SUBNET", "NAME");
                     for (name, subnet) in store.networks()? {
                         println!("{name:<24}  {}", subnet.cidr());
+                    }
+                }
+                NetworkCommand::Prune { force } => {
+                    if confirm(force, "all unused networks")? {
+                        print_removed(&store.prune_networks()?);
                     }
                 }
                 NetworkCommand::Rm { names } => {
@@ -1262,6 +1392,11 @@ async fn main() -> Result<()> {
                 VolumeCommand::Ls => {
                     for name in store.volumes()? {
                         println!("{name}");
+                    }
+                }
+                VolumeCommand::Prune { all, force } => {
+                    if confirm(force, "unused volumes")? {
+                        print_removed(&store.prune_volumes(all)?);
                     }
                 }
                 VolumeCommand::Rm { names } => {
